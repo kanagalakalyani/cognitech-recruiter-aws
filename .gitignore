@@ -16,3 +16,7 @@ backend/storage/
 # Frontend
 frontend/node_modules/
 frontend/dist/
+
+# Local/server-generated files
+.env.backup
+frontend/tsconfig.tsbuildinfo
