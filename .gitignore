@@ -1,7 +1,18 @@
+# Python virtual environment
+.venv/
+backend/.venv/
+
+# Python cache
 __pycache__/
 *.pyc
+.pytest_cache/
+
+# Environment/secrets
 .env
+
+# Backend storage
 backend/storage/
+
+# Frontend
 frontend/node_modules/
 frontend/dist/
-.pytest_cache/

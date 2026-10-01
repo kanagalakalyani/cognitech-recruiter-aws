@@ -76,7 +76,7 @@ export default function Layout({ children }: { children: ReactNode }) {
       <Link to={isStaff(user) ? "/" : "/delegation"} className="flex items-center gap-2.5 px-4 py-4">
         <img src="/favicon.svg" className="h-8 w-8" alt="" />
         <div className="leading-tight">
-          <div className="text-sm font-semibold text-white">Cognitech</div>
+          <div className="text-sm font-semibold text-white">Smart Recruiter</div>
           <div className="text-[11px] text-brand-200">Recruiter Workflow</div>
         </div>
       </Link>
