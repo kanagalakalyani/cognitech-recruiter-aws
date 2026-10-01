@@ -15,7 +15,7 @@ jobs:
         with: { python-version: "3.11" }
       - run: pip install -r backend/requirements-dev.txt
       - name: Tests (SQLite)
-        run: cd backend && pytest
+        run: cd backend && python -m pytest
       - name: Tests (PostgreSQL)
         run: cd backend && TEST_DATABASE_URL=postgresql+psycopg2://cognitech:cognitech@localhost:5432/cognitech_test pytest
   frontend:
