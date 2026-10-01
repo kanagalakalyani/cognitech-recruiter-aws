@@ -34,6 +34,7 @@ function HomeRoute() {
   return isStaff(user) ? <Home /> : <Navigate to="/delegation" replace />;
 }
 
+// Git practice change
 export default function App() {
   return (
     <AuthProvider>
