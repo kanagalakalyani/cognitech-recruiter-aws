@@ -477,6 +477,10 @@ class DraftReq(BaseModel):
     requirement_id: int | None = None
 
 
+class SequenceReq(BaseModel):
+    requirement_id: int | None = None
+
+
 DRAFT_KINDS = {"linkedin_note", "intro_message", "cold_email", "follow_up", "reengagement", "offer_explainer", "check_in", "dm", "process_summary"}
 
 
@@ -494,8 +498,9 @@ def new_draft(cid: int, body: DraftReq, db: Session = Depends(get_db), u: User =
     return row(d)
 
 
+
 @router.post("/{cid}/sequence")
-def new_sequence(cid: int, body: DraftReq, db: Session = Depends(get_db), u: User = Depends(require_roles(*STAFF))):
+def new_sequence(cid: int, body: SequenceReq, db: Session = Depends(get_db), u: User = Depends(require_roles(*STAFF))):
     c = get_candidate_for(db, u, cid)
     if not c.email:
         raise HTTPException(422, "Candidate has no email address")
@@ -506,6 +511,8 @@ def new_sequence(cid: int, body: DraftReq, db: Session = Depends(get_db), u: Use
         raise HTTPException(422, str(e))
     db.commit()
     return {"sequence": row(seq), "drafts": [row(d) for d in db.query(Draft).filter_by(sequence_id=seq.id).order_by(Draft.step).all()]}
+
+    
 
 
 class DelegateIn(BaseModel):
