@@ -45,7 +45,7 @@ export default function Home() {
           <>
             {isManager(user) && (
               <select className="input w-48" value={viewAs} onChange={(e) => setViewAs(e.target.value ? Number(e.target.value) : "")}>
-                <option value="">My view</option>
+                <option value="">View</option>
                 {(users || [])
                   .filter((u) => u.role === "recruiter")
                   .map((u) => (
