@@ -20,6 +20,7 @@ import {
   Phone,
   Send,
   ShieldCheck,
+  Upload,
   Sparkles,
   TicketCheck,
   XCircle,
@@ -45,7 +46,7 @@ export default function Candidate360() {
   const { data, error, loading, reload } = useApi<any>(`/api/candidates/${id}`, [id]);
   const { data: meta } = useApi<any>("/api/candidates/meta");
   const { data: users } = useApi<any[]>("/api/users");
-  const [tab, setTab] = useState("overview");
+  const [tab, setTab] = useState(params.get("tab") || "overview");
   const [modal, setModal] = useState<null | "call" | "stage" | "delegate" | "followup">(null);
   const staff = isStaff(user);
 
@@ -190,6 +191,7 @@ export default function Candidate360() {
             { key: "qualification", label: "Qualification" },
             { key: "process", label: "Process & consent" },
             { key: "documents", label: "Documents", count: data.documents.items.length || undefined },
+            ...(user && OFFER_ROLES.includes(user.role) ? [{ key: "offer", label: "Offer letter", count: data.offer_letters?.filter((o: any) => o.status === "pending_approval").length || undefined }] : []),
             { key: "outreach", label: "Outreach", count: data.drafts.filter((d: any) => ["pending_approval", "blocked", "manual_send"].includes(d.status)).length || undefined },
             { key: "timeline", label: "Timeline", count: data.timeline.length },
             { key: "tickets", label: "Tickets", count: data.tickets.length || undefined },
@@ -202,6 +204,7 @@ export default function Candidate360() {
         {tab === "qualification" && <Qualification data={data} meta={meta} staff={staff} reload={reload} />}
         {tab === "process" && <ProcessConsent data={data} meta={meta} staff={staff} reload={reload} />}
         {tab === "documents" && <Documents data={data} reload={reload} />}
+        {tab === "offer" && user && OFFER_ROLES.includes(user.role) && <OfferLetter data={data} reload={reload} />}
         {tab === "outreach" && <Outreach data={data} reload={reload} />}
         {tab === "timeline" && <Timeline items={data.timeline} />}
         {tab === "tickets" && <Tickets items={data.tickets} />}
@@ -897,6 +900,281 @@ function ProcessConsent({ data, meta, staff, reload }: any) {
 }
 
 // ---------------------------------------------------------------------------
+// Onboarding and TA leads (and admins) get the full tab; Payroll only records its decision and never sees the PDF.
+const OFFER_ROLES = ["onboarding", "ta_lead", "payroll", "admin"];
+const OFFER_TONE: Record<string, string> = { uploaded: "blue", pending_approval: "amber", on_hold: "amber", approved: "green", rejected: "red", superseded: "gray", sent: "green" };
+const ROLE_LABEL: Record<string, string> = { payroll: "Payroll" };
+const OFFER_LABEL: Record<string, string> = { uploaded: "Ready to submit", pending_approval: "Waiting for approval", on_hold: "On hold", approved: "Approved", rejected: "Rejected", superseded: "Replaced", sent: "Sent to candidate" };
+
+function OfferLetter({ data, reload }: any) {
+  const { user } = useAuth();
+  if (user?.role === "payroll") return <PayrollOfferDecision data={data} reload={reload} />;
+  return <OfferLetterFull data={data} reload={reload} />;
+}
+
+function PayrollOfferDecision({ data, reload }: any) {
+  const { user } = useAuth();
+  const toast = useToast();
+  const c = data.candidate;
+  const o = (data.offer_letters || []).find((x: any) => x.approver_id === user?.id && x.status !== "superseded");
+  const [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState<"" | "reject" | "hold">("");
+  const [reason, setReason] = useState("");
+  const open = !!o && ["pending_approval", "on_hold"].includes(o.status);
+
+  async function decide(decision: "approve" | "reject" | "hold") {
+    setBusy(true);
+    try {
+      await post(`/api/candidates/${c.id}/offer-letters/${o.id}/decision`, { decision, note: decision === "approve" ? "" : reason });
+      toast("success", decision === "approve" ? "Offer letter approved" : decision === "hold" ? "Offer letter put on hold" : "Offer letter rejected");
+      setMode("");
+      setReason("");
+      reload();
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card title="Offer letter approval" subtitle="Onboarding has prepared an offer letter for this candidate. Approve it, reject it, or put it on hold.">
+      {!o ? (
+        <div className="text-sm text-slate-500">No offer letter is waiting for your decision.</div>
+      ) : (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex-1 min-w-[12rem] text-sm">
+              <div className="font-medium">{c.full_name}</div>
+              <div className="text-[11px] text-slate-500">
+                Sent by {o.submitted_by_name || "—"} {o.submitted_at && relTime(o.submitted_at)}
+                {o.decided_at && ` · ${OFFER_LABEL[o.status].toLowerCase()} ${relTime(o.decided_at)}`}
+              </div>
+            </div>
+            <Badge tone={OFFER_TONE[o.status]}>{OFFER_LABEL[o.status]}</Badge>
+          </div>
+          {o.notes && <div className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">Notes from Onboarding: {o.notes}</div>}
+          {o.decision_note && <div className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">Your note: {o.decision_note}</div>}
+          {open && (
+            <div className="rounded-lg bg-amber-50 dark:bg-amber-500/10 p-3">
+              <div className="text-sm font-medium mb-2">{o.status === "on_hold" ? "This offer letter is on hold — approve or reject it when ready" : "Your approval is needed"}</div>
+              {!mode ? (
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="success" icon={<Check className="h-4 w-4" />} loading={busy} onClick={() => decide("approve")}>
+                    Approve
+                  </Button>
+                  {o.status !== "on_hold" && (
+                    <Button variant="ghost" onClick={() => setMode("hold")}>
+                      Hold…
+                    </Button>
+                  )}
+                  <Button variant="ghost" onClick={() => setMode("reject")}>
+                    Reject…
+                  </Button>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <textarea className="input" rows={2} placeholder={mode === "hold" ? "Why is it on hold? What are you waiting for?" : "What needs to change?"} value={reason} onChange={(e) => setReason(e.target.value)} />
+                  <div className="flex gap-2">
+                    <Button variant={mode === "reject" ? "danger" : "primary"} disabled={!reason.trim()} loading={busy} onClick={() => decide(mode)}>
+                      {mode === "hold" ? "Put on hold" : "Reject offer letter"}
+                    </Button>
+                    <Button variant="ghost" onClick={() => setMode("")}>
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function OfferLetterFull({ data, reload }: any) {
+  const { user } = useAuth();
+  const toast = useToast();
+  const c = data.candidate;
+  const letters: any[] = data.offer_letters || [];
+  const approvers: any[] = (data.offer_approvers || []).filter((a: any) => a.id !== user?.id);
+  const current = letters.find((o) => o.status !== "superseded");
+  const history = letters.filter((o) => o !== current);
+  const canEdit = !!user && ["onboarding", "admin"].includes(user.role);
+  const canOpen = !!user && ["onboarding", "ta_lead", "admin"].includes(user.role);
+
+  const [file, setFile] = useState<File | null>(null);
+  const [fileKey, setFileKey] = useState(0); // remount the file input to clear it after upload
+  const [notes, setNotes] = useState("");
+  const [approverId, setApproverId] = useState<string>("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+
+  async function run(fn: () => Promise<any>, ok: string) {
+    setBusy(true);
+    try {
+      await fn();
+      toast("success", ok);
+      reload();
+      return true;
+    } catch (e) {
+      toast("error", errMsg(e));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function upload() {
+    if (!file) return;
+    const form = new FormData();
+    form.append("file", file);
+    form.append("notes", notes);
+    if (await run(() => api(`/api/candidates/${c.id}/offer-letters`, { method: "POST", form }), "Offer letter uploaded — now send it to Payroll for approval")) {
+      setFile(null);
+      setFileKey((k: number) => k + 1);
+      setNotes("");
+    }
+  }
+  async function open(o: any) {
+    try {
+      const res = await fetch(`/api/candidates/${c.id}/offer-letters/${o.id}/download`, { headers: { Authorization: `Bearer ${getToken()}` } });
+      if (!res.ok) throw new Error((await res.json()).detail || res.statusText);
+      window.open(URL.createObjectURL(await res.blob()), "_blank");
+    } catch (e) {
+      toast("error", errMsg(e));
+    }
+  }
+  const submit = () => run(() => post(`/api/candidates/${c.id}/offer-letters/${current.id}/submit`, { approver_id: Number(approverId) }), "Sent to Payroll for approval — the approver has been emailed");
+  const send = () =>
+    run(() => post(`/api/candidates/${c.id}/offer-letters/${current.id}/send`, { message }), `Offer letter emailed to ${c.email}`).then((ok) => {
+      if (ok) setMessage("");
+    });
+
+  const step = !current ? 1 : current.status === "uploaded" ? 2 : ["pending_approval", "on_hold"].includes(current.status) ? 3 : current.status === "approved" ? 4 : current.status === "sent" ? 5 : 1;
+  const steps = ["Upload offer letter", "Send to Payroll", "Payroll approves", "Send to candidate"];
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-3">
+      <div className="lg:col-span-2 space-y-4">
+        <Card title="Offer letter" subtitle="Onboarding uploads the finished offer letter once and sends it to Payroll for approval, then emails the approved letter to the candidate.">
+          <ol className="flex flex-wrap gap-x-6 gap-y-2 text-xs mb-4">
+            {steps.map((label, i) => (
+              <li key={label} className={cx("flex items-center gap-1.5", i + 1 < step ? "text-emerald-700 dark:text-emerald-300" : i + 1 === step ? "font-semibold text-brand-800 dark:text-brand-200" : "text-slate-400")}>
+                {i + 1 < step ? <CheckCircle2 className="h-4 w-4" /> : <Circle className="h-4 w-4" />}
+                {label}
+              </li>
+            ))}
+          </ol>
+
+          {current && (
+            <div className="rounded-lg border border-slate-200 dark:border-white/10 p-3 mb-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <FileText className="h-4 w-4 text-[var(--series-1)]" />
+                <div className="flex-1 min-w-[12rem]">
+                  <div className="text-sm font-medium">{current.filename}</div>
+                  <div className="text-[11px] text-slate-500">
+                    Uploaded {fmtDateTime(current.uploaded_at)} by {current.uploaded_by_name || "—"}
+                    {current.submitted_at && ` · sent to ${current.approver_name} ${relTime(current.submitted_at)}`}
+                    {current.decided_at && ` · ${OFFER_LABEL[current.status].toLowerCase()} ${relTime(current.decided_at)}${current.decided_via === "email" ? " via email" : ""}`}
+                    {current.sent_at && ` · emailed to ${current.sent_to} by ${current.sent_by_name || "—"} ${relTime(current.sent_at)}`}
+                  </div>
+                </div>
+                <Badge tone={OFFER_TONE[current.status]}>{OFFER_LABEL[current.status]}</Badge>
+                {canOpen && (
+                  <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" />} onClick={() => open(current)}>
+                    Open
+                  </Button>
+                )}
+              </div>
+              {current.notes && <div className="text-xs text-slate-600 dark:text-slate-300 mt-2 whitespace-pre-wrap">Notes: {current.notes}</div>}
+              {current.decision_note && (
+                <div className={cx("text-xs mt-2 whitespace-pre-wrap", current.status === "rejected" ? "text-red-700 dark:text-red-300" : current.status === "on_hold" ? "text-amber-700 dark:text-amber-300" : "text-slate-600 dark:text-slate-300")}>
+                  {current.status === "rejected" ? "Reason: " : current.status === "on_hold" ? "On hold: " : "Payroll note: "}
+                  {current.decision_note}
+                </div>
+              )}
+            </div>
+          )}
+
+          {canEdit && current?.status === "uploaded" && (
+            <div className="flex flex-wrap items-end gap-2 mb-4">
+              <div className="flex-1 min-w-[14rem]">
+                <Field label="Payroll approver">
+                  <select className="input" value={approverId} onChange={(e) => setApproverId(e.target.value)}>
+                    <option value="">Choose a Payroll team member…</option>
+                    {approvers.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name} ({ROLE_LABEL[a.role] || humanize(a.role)})
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              </div>
+              <Button variant="primary" icon={<Send className="h-4 w-4" />} disabled={!approverId} loading={busy} onClick={submit}>
+                Send for approval
+              </Button>
+            </div>
+          )}
+
+          {canEdit && current?.status === "approved" && (
+            <div className="rounded-lg bg-emerald-50 dark:bg-emerald-500/10 p-3 mb-4 space-y-2">
+              <div className="text-sm font-medium">Approved — ready to send to the candidate</div>
+              {c.email_opt_out ? (
+                <div className="text-xs text-red-700 dark:text-red-300">{c.full_name} has unsubscribed from emails. Share the offer letter another way.</div>
+              ) : !c.email ? (
+                <div className="text-xs text-red-700 dark:text-red-300">Add the candidate's email address to send the offer letter.</div>
+              ) : (
+                <>
+                  <div className="text-xs text-slate-600 dark:text-slate-300">
+                    The PDF will be emailed to <b>{c.email}</b> as an attachment.
+                  </div>
+                  <textarea className="input" rows={2} placeholder="Add a personal note to the email (optional)" value={message} onChange={(e) => setMessage(e.target.value)} />
+                  <Button variant="primary" icon={<Send className="h-4 w-4" />} loading={busy} onClick={send}>
+                    Send offer letter to candidate
+                  </Button>
+                </>
+              )}
+            </div>
+          )}
+
+          {canEdit && (!current || current.status === "rejected") && (
+            <div className="space-y-2">
+              <div className="text-sm font-medium">{current ? "Upload a corrected offer letter" : "Upload the offer letter"}</div>
+              <input key={fileKey} type="file" accept="application/pdf,.pdf" className="block text-sm text-slate-600 dark:text-slate-300 file:mr-3 file:cursor-pointer file:rounded-lg file:border file:border-solid file:border-slate-300 file:bg-white file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-slate-700 hover:file:bg-slate-50 dark:file:border-white/15 dark:file:bg-white/5 dark:file:text-slate-200" onChange={(e) => setFile(e.target.files?.[0] || null)} />
+              <textarea className="input" rows={2} placeholder="Notes for Payroll (optional): rate, start date, client…" value={notes} onChange={(e) => setNotes(e.target.value)} />
+              <Button icon={<Upload className="h-4 w-4" />} disabled={!file} loading={busy} onClick={upload}>
+                Upload PDF
+              </Button>
+              {!current && <div className="text-[11px] text-slate-500">The offer letter is uploaded once. A new version can only be uploaded if Payroll rejects it.</div>}
+            </div>
+          )}
+          {!canEdit && !current && <div className="text-sm text-slate-500">No offer letter yet. Onboarding uploads it here.</div>}
+        </Card>
+      </div>
+
+      <Card title="History">
+        {history.length === 0 ? (
+          <div className="text-sm text-slate-500">No earlier versions.</div>
+        ) : (
+          <ul className="space-y-2">
+            {history.map((o) => (
+              <li key={o.id} className="text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="flex-1 truncate">{o.filename}</span>
+                  <Badge tone={OFFER_TONE[o.status]}>{OFFER_LABEL[o.status]}</Badge>
+                </div>
+                <div className="text-slate-500">{fmtDateTime(o.uploaded_at)}</div>
+                {o.decision_note && <div className="text-slate-500">“{o.decision_note}”</div>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+    </div>
+  );
+}
+
 function Documents({ data, reload }: any) {
   const { user } = useAuth();
   const toast = useToast();
