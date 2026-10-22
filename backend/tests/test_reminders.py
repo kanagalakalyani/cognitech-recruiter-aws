@@ -8,7 +8,7 @@ from app.models import DocumentRequest, FollowUp, Job, Notification, OutboundEma
 from app.scheduler import tick
 from app.settings_store import set_setting
 from app.util import now
-from tests.conftest import grant_consent
+from tests.conftest import fill_item, grant_consent
 
 
 def _doc_request(db, c):
@@ -42,13 +42,13 @@ def test_document_reminders_every_48h_then_escalate(db, make_candidate, clock, u
 def test_reminder_lists_only_missing_documents(db, make_candidate, clock):
     c = make_candidate(stage="process_explained")
     req = _doc_request(db, c)
-    resume = next(i for i in req.items if i.doc_type == "resume")
-    documents.store_upload(db, resume, "cv.pdf", "application/pdf", b"%PDF" + b" " * 2048, None)
+    i20 = next(i for i in req.items if i.doc_type == "i20")
+    assert fill_item(db, i20)["ok"]
     clock.advance(hours=49)
     documents.process_reminders(db)
     reminder = db.query(OutboundEmail).filter_by(candidate_id=c.id).order_by(OutboundEmail.created_at.desc()).first()
-    assert "Updated resume" not in reminder.text
-    assert "photo ID" in reminder.text
+    assert "Current I-20" not in reminder.text
+    assert "Passport" in reminder.text
 
 
 def test_no_reminders_once_complete(db, make_candidate, clock):
@@ -62,16 +62,61 @@ def test_no_reminders_once_complete(db, make_candidate, clock):
 def test_upload_validation_rules(db, make_candidate):
     c = make_candidate(stage="process_explained")
     req = _doc_request(db, c)
-    photo_id = next(i for i in req.items if i.doc_type == "photo_id")
-    bad_type = documents.store_upload(db, photo_id, "id.exe", "application/x-msdownload", b"x" * 5000, None)
+    passport = next(i for i in req.items if i.doc_type == "passport")
+    dob = {"date_of_birth": "1995-01-01"}
+
+    def upload(content_type, expiry):
+        return documents.submit_item(db, passport, {**dob, "expiry_date": expiry}, "passport", content_type, b"x" * 5000)
+
+    bad_type = upload("application/x-msdownload", None)
     assert not bad_type["ok"] and "type" in bad_type["errors"][0]
-    no_exp = documents.store_upload(db, photo_id, "id.pdf", "application/pdf", b"x" * 5000, None)
-    assert any("expiry" in e for e in no_exp["errors"])
-    expired = documents.store_upload(db, photo_id, "id.pdf", "application/pdf", b"x" * 5000, (now() - timedelta(days=1)).date())
-    assert any("expired" in e for e in expired["errors"])
-    soon = documents.store_upload(db, photo_id, "id.pdf", "application/pdf", b"x" * 5000, (now() + timedelta(days=20)).date())
+    assert any("expiry" in e for e in upload("application/pdf", None)["errors"])
+    assert any("expired" in e for e in upload("application/pdf", (now() - timedelta(days=1)).date().isoformat())["errors"])
+    assert passport.status == "missing" and passport.storage_key is None  # failed submissions save nothing
+    soon = upload("image/jpeg", (now() + timedelta(days=20)).date().isoformat())
     assert soon["ok"] and soon["warnings"]
-    assert photo_id.status == "uploaded"
+    assert passport.status == "uploaded" and passport.expiry_date == (now() + timedelta(days=20)).date()
+    assert passport.field_values["date_of_birth"] == "1995-01-01"
+
+
+def test_pdf_only_items_reject_jpeg(db, make_candidate):
+    c = make_candidate(stage="process_explained")
+    req = _doc_request(db, c)
+    for doc_type in ("i20", "work_authorization"):
+        item = next(i for i in req.items if i.doc_type == doc_type)
+        res = documents.submit_item(db, item, {}, "scan.jpg", "image/jpeg", b"x" * 5000)
+        assert any("PDF only" in e for e in res["errors"]), res
+    degree = next(i for i in req.items if i.doc_type == "masters_degree")
+    assert documents.submit_item(db, degree, {}, "degree.jpg", "image/jpeg", b"x" * 5000)["ok"]
+
+
+def test_typed_items_are_validated(db, make_candidate):
+    c = make_candidate(stage="process_explained")
+    req = _doc_request(db, c)
+    item = {i.doc_type: i for i in req.items}
+
+    dso = documents.submit_item(db, item["dso_contact"], {"name": "Jordan Ellis", "email": "not-an-email", "phone": "123"})
+    assert not dso["ok"] and len(dso["errors"]) == 2
+    assert fill_item(db, item["dso_contact"])["ok"]
+    assert item["dso_contact"].status == "uploaded" and item["dso_contact"].field_values["name"] == "Jordan Ellis"
+
+    five = "\n".join(f"{n}. duty" for n in range(1, 6))
+    assert any("at least 6" in e for e in fill_item(db, item["job_details"], job_duties=five)["errors"])
+    nine = "\n".join(f"• duty {n}" for n in range(1, 10))
+    many = fill_item(db, item["job_details"], job_duties=nine)
+    assert many["ok"] and many["warnings"]
+
+    assert not fill_item(db, item["current_address"], zip="7500")["ok"]
+    assert fill_item(db, item["current_address"])["ok"]  # apt # is optional
+
+    wa = fill_item(db, item["work_authorization"], start_date=(now() + timedelta(days=500)).date().isoformat())
+    assert any("Start date" in e for e in wa["errors"])
+    assert any("past" in e for e in fill_item(db, item["passport"], date_of_birth=(now() + timedelta(days=1)).date().isoformat())["errors"])
+
+    # Once a file is stored, the typed answers can be corrected without uploading it again.
+    assert fill_item(db, item["passport"])["ok"]
+    assert documents.submit_item(db, item["passport"], {"expiry_date": (now() + timedelta(days=900)).date().isoformat(), "date_of_birth": "1994-05-05"})["ok"]
+    assert item["passport"].field_values["date_of_birth"] == "1994-05-05"
 
 
 def test_follow_up_reminders_notify_recruiters(db, make_candidate, users, run_jobs):

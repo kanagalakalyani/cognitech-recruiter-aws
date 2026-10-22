@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import base64
 import html as html_lib
-from datetime import date
+import json
 from urllib.parse import unquote, urlparse
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
@@ -66,32 +66,32 @@ def portal(token: str, db: Session = Depends(get_db)):
         "status": req.status,
         "expires_at": aware(req.expires_at).isoformat(),
         "max_file_mb": get_setting(db, "documents.max_file_mb"),
-        "accepted": ["PDF", "JPG", "PNG", "DOCX (resume only)"],
         "items": [
-            {"id": i.id, "label": i.label, "required": i.required, "needs_expiry": i.needs_expiry, "status": i.status,
-             "handled_by": i.handled_by, "filename": i.filename, "validation": i.validation, "review_note": i.review_note if i.status == "rejected" else ""}
+            {"id": i.id, "label": i.label, "required": i.required, "status": i.status, "handled_by": i.handled_by, "filename": i.filename,
+             "values": i.field_values or {}, "validation": i.validation, "review_note": i.review_note if i.status == "rejected" else "",
+             **documents.spec_for(i).to_dict()}
             for i in req.items
         ],
     }
 
 
 @router.post("/public/portal/{token}/items/{item_id}")
-async def upload(token: str, item_id: int, request: Request, file: UploadFile = File(...), expiry_date: str | None = Form(None), db: Session = Depends(get_db)):
+async def upload(token: str, item_id: int, request: Request, file: UploadFile | None = File(None), fields: str | None = Form(None), db: Session = Depends(get_db)):
     req = _portal_request(db, token)
     item = db.get(DocumentItem, item_id)
     if item is None or item.request_id != req.id:
         raise HTTPException(404)
     if item.status == "verified":
         raise HTTPException(409, "This document is already verified")
-    data = await file.read()
-    exp = None
-    if expiry_date:
-        try:
-            exp = date.fromisoformat(expiry_date)
-        except ValueError:
-            raise HTTPException(422, "Expiry date must be YYYY-MM-DD")
     try:
-        result = documents.store_upload(db, item, file.filename or "upload", file.content_type or "", data, exp)
+        values = json.loads(fields) if fields else {}
+    except ValueError:
+        raise HTTPException(422, "fields must be a JSON object")
+    if not isinstance(values, dict):
+        raise HTTPException(422, "fields must be a JSON object")
+    data = await file.read() if file else None
+    try:
+        result = documents.submit_item(db, item, values, file.filename if file else None, file.content_type if file else None, data)
     except documents.DocumentRuleError as e:
         raise HTTPException(410, str(e))
     audit(db, "portal.upload", "document", item.id, None, {"ok": result["ok"]}, client_ip(request))

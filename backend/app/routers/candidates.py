@@ -4,12 +4,13 @@ from __future__ import annotations
 import csv
 import io
 import json
+from datetime import date
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from ..audit import audit
@@ -23,6 +24,8 @@ from ..constants import (
     OFFER_DISCLAIMER,
     QUALIFICATION_FIELDS,
     REQUIRED_FOR_QUALIFIED,
+    ROSTER_ROLES,
+    ROSTER_STAGES,
     STAGE_LABELS,
     STAGES,
     TEAMS,
@@ -30,7 +33,7 @@ from ..constants import (
 )
 from ..db import get_db
 from ..deps import client_ip, current_user, get_candidate_for, require_roles
-from ..engine import ai, compliance, dedupe, documents, followups, matching, offers, outreach, stages, tickets
+from ..engine import ai, compliance, dedupe, documents, followups, matching, offers, outreach, profile, stages, tickets
 from ..engine.events import emit
 from ..engine.intake import upsert_candidate
 from ..models import (
@@ -89,11 +92,37 @@ def list_candidates(
         qry = qry.filter(Candidate.hot_reply.is_(hot))
     if q:
         like = f"%{q.lower()}%"
-        from sqlalchemy import func
-
         qry = qry.filter(or_(func.lower(Candidate.full_name).like(like), func.lower(Candidate.email).like(like), func.lower(Candidate.headline).like(like), Candidate.phone.like(like)))
     rows = qry.order_by(Candidate.updated_at.desc()).limit(min(limit, 1000)).all()
     return [candidate_card(c) for c in rows]
+
+
+def roster_query(db: Session):
+    """People from the Onboarding stage onward, plus anyone who already has an employment start date."""
+    return db.query(Candidate).filter(
+        Candidate.merged_into_id.is_(None),
+        Candidate.purged.is_(False),
+        or_(Candidate.stage.in_(ROSTER_STAGES), Candidate.employment_start_date.is_not(None)),
+    )
+
+
+def roster_row(c: Candidate) -> dict:
+    return {
+        "id": c.id,
+        "full_name": c.full_name,
+        "email": c.email,
+        "phone": c.phone,
+        "work_authorization": c.work_authorization,
+        "employment_start_date": c.employment_start_date.isoformat() if c.employment_start_date else None,
+        "employment_end_date": c.employment_end_date.isoformat() if c.employment_end_date else None,
+        "stage": c.stage,
+    }
+
+
+@router.get("/roster")
+def roster(db: Session = Depends(get_db), u: User = Depends(require_roles(*ROSTER_ROLES))):
+    """Employee list for Payroll, Onboarding, Immigration and Marketing, sorted by name."""
+    return [roster_row(c) for c in roster_query(db).order_by(func.lower(Candidate.full_name), Candidate.id).limit(2000).all()]
 
 
 class CandidateIn(BaseModel):
@@ -205,6 +234,7 @@ def get_360(cid: int, request: Request, db: Session = Depends(get_db), u: User =
     users = {x.id: x.name for x in db.query(User).all()}
     result = {
         "candidate": candidate_full(c),
+        "profile": profile.profile(c, u),
         "owner": users.get(c.owner_id),
         "stage_index": STAGES.index(c.stage) if c.stage in STAGES else len(STAGES),
         "gates": {
@@ -222,7 +252,11 @@ def get_360(cid: int, request: Request, db: Session = Depends(get_db), u: User =
         "documents": {
             "request": row(req) if req else None,
             "portal_url": documents.portal_url(req) if req else None,
-            "items": [row(i, exclude={"storage_key"}) for i in (req.items if req else [])],
+            # Typed answers (date of birth, address, …) follow the same rule as opening the files.
+            "items": [
+                {**row(i, exclude={"storage_key"} if can_open_documents(u, c) else {"storage_key", "field_values"}), **documents.spec_for(i).to_dict()}
+                for i in (req.items if req else [])
+            ],
             "folder": row(folder) if folder else None,
         },
         "consent": [row(x, exclude={"token"}) for x in consent],
@@ -243,6 +277,26 @@ def get_360(cid: int, request: Request, db: Session = Depends(get_db), u: User =
     return result
 
 
+class ProfileIn(BaseModel):
+    full_name: str | None = None
+    phone: str | None = None
+    email: str | None = None
+    address: dict | None = None
+    work_authorization: str | None = None
+    ssn: str | None = None
+    university: str | None = None
+    passport_expiry_date: date | None = None
+    date_of_birth: date | None = None
+    employment_start_date: date | None = None
+    employment_end_date: date | None = None
+    dso_contact: dict | None = None
+    job_role: str | None = None
+    current_project_status: str | None = None
+    linkedin_url: str | None = None
+    source: str | None = None
+    skills: list[str] | str | None = None
+
+
 @router.patch("/{cid}")
 def update_fields(cid: int, body: CandidateIn, db: Session = Depends(get_db), u: User = Depends(require_roles(*STAFF))):
     c = get_candidate_for(db, u, cid)
@@ -257,6 +311,24 @@ def update_fields(cid: int, body: CandidateIn, db: Session = Depends(get_db), u:
     emit(db, "candidate.updated", candidate_id=cid, user_id=u.id, payload={"fields": list(data)})
     db.commit()
     return candidate_full(c)
+
+
+@router.patch("/{cid}/profile")
+def update_profile(cid: int, body: ProfileIn, db: Session = Depends(get_db), u: User = Depends(require_roles("onboarding"))):
+    """The Onboarding / Payroll candidate record (basic profile, employment, extras). Only Onboarding and admins edit it."""
+    c = get_candidate_for(db, u, cid)
+    try:
+        changed = profile.apply_update(c, body.model_dump(exclude_unset=True))
+    except profile.ProfileError as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    if changed:
+        audit(db, "candidate.updated", "candidate", cid, u.id, {"fields": changed})
+        if {"skills", "work_authorization"} & set(changed):
+            matching.score_candidate_against_open(db, c)
+        emit(db, "candidate.updated", candidate_id=cid, user_id=u.id, payload={"fields": changed})
+    db.commit()
+    return {"candidate": candidate_full(c), "profile": profile.profile(c, u)}
 
 
 # ---------------------------------------------------------------------------
@@ -572,6 +644,10 @@ def snooze(cid: int, days: int = 1, db: Session = Depends(get_db), u: User = Dep
 # ---------------------------------------------------------------------------
 # Documents (staff side)
 # ---------------------------------------------------------------------------
+def can_open_documents(u: User, c: Candidate) -> bool:
+    return u.role in ("onboarding", "ta_lead", "admin") or (u.role == "recruiter" and c.owner_id == u.id)
+
+
 @router.post("/{cid}/documents/request")
 def request_docs(cid: int, db: Session = Depends(get_db), u: User = Depends(require_roles(*STAFF))):
     c = get_candidate_for(db, u, cid)
@@ -593,7 +669,7 @@ def request_docs(cid: int, db: Session = Depends(get_db), u: User = Depends(requ
 def checklist_preview(cid: int, db: Session = Depends(get_db), u: User = Depends(require_roles(*STAFF))):
     c = get_candidate_for(db, u, cid)
     try:
-        return {"items": [{"doc_type": d, "label": documents.DOC_TYPES[d][0]} for d in documents.build_checklist(c)]}
+        return {"items": [{"doc_type": d, "label": documents.DOC_SPECS[d].label} for d in documents.build_checklist(c)]}
     except documents.DocumentRuleError as e:
         return {"items": [], "error": str(e)}
 
@@ -604,7 +680,7 @@ def download(cid: int, item_id: int, request: Request, db: Session = Depends(get
     item = db.get(DocumentItem, item_id)
     if item is None or item.candidate_id != cid or not item.storage_key:
         raise HTTPException(404)
-    if u.role == "recruiter" and c.owner_id != u.id:
+    if not can_open_documents(u, c):
         raise HTTPException(403, "Only the owning recruiter, Onboarding or TA leads can open documents")
     audit(db, "document.downloaded", "document", item_id, u.id, {"candidate_id": cid}, client_ip(request))
     db.commit()

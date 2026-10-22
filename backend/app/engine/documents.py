@@ -1,10 +1,13 @@
-"""Rule-based document checklists, the secure upload portal, validation, reminders and verification.
+"""Document checklists, the secure upload portal, validation, reminders and verification.
 
-The checklist is built only from rules (work authorization + employment type). There is no
-free-form document request, so recruiters can't collect documents that aren't needed.
+Every candidate gets the same fixed checklist. Each item is a file upload, a set of typed fields
+(e.g. DSO contact, current address), or both (e.g. passport + expiry date and date of birth).
+There is no free-form document request, so recruiters can't collect documents that aren't needed.
 """
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 from sqlalchemy.orm import Session
@@ -16,7 +19,7 @@ from ..settings_store import get_setting
 from ..storage import get_storage
 from ..util import aware, now, slugify, to_local
 
-FOLDERS = ["01_Resume", "02_Identity", "03_Work_Authorization", "04_Offer", "05_Payroll", "06_Correspondence"]
+FOLDERS = ["01_Resume", "02_Identity", "03_Work_Authorization", "04_Offer", "05_Payroll", "06_Correspondence", "07_Education"]
 FOLDER_ACL = ["recruiter:owner", "onboarding", "ta_lead", "admin"]
 
 ALLOWED_TYPES = {
@@ -25,39 +28,110 @@ ALLOWED_TYPES = {
     "image/png": "png",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
 }
+FILE_TYPE_NAMES = {"pdf": "PDF", "jpg": "JPEG", "png": "PNG", "docx": "DOCX"}
 
-# doc_type: (label, folder, needs_expiry, handled_by)
-DOC_TYPES = {
-    "resume": ("Updated resume", "01_Resume", False, None),
-    "photo_id": ("Government-issued photo ID (driver's license or state ID)", "02_Identity", True, None),
-    "passport": ("Passport (photo page)", "02_Identity", True, None),
-    "green_card": ("Permanent resident card (front and back)", "03_Work_Authorization", True, None),
-    "ead_card": ("EAD card (front and back)", "03_Work_Authorization", True, None),
-    "work_permit_notice": ("Current approval notice", "03_Work_Authorization", True, None),
-    "travel_record": ("Most recent arrival/departure record", "03_Work_Authorization", False, None),
-    "training_plan": ("Training plan form — coordinated with our authorized team", "03_Work_Authorization", False, "immigration"),
-    "tn_letter": ("Current TN approval document", "03_Work_Authorization", True, None),
-    "offer_letter": ("Signed offer letter", "04_Offer", False, None),
-    "w4": ("Federal withholding form (W-4)", "05_Payroll", False, None),
-    "direct_deposit": ("Direct deposit form", "05_Payroll", False, None),
-    "w9": ("W-9 for your company", "05_Payroll", False, None),
-    "vendor_agreement": ("Signed vendor agreement (MSA)", "05_Payroll", False, None),
-    "coi": ("Certificate of insurance", "05_Payroll", True, None),
+# A typed field under this key is also stored in DocumentItem.expiry_date and checked for expiry.
+EXPIRY_KEY = "expiry_date"
+JOB_DUTIES_MIN, JOB_DUTIES_MAX = 6, 7
+
+
+@dataclass(frozen=True)
+class Field:
+    key: str
+    label: str
+    kind: str = "text"  # text | email | tel | date | textarea | zip
+    required: bool = True
+    cols: int = 6  # width on the portal's 6-column grid
+    placeholder: str = ""
+
+
+@dataclass(frozen=True)
+class DocSpec:
+    label: str
+    folder: str
+    file_types: tuple[str, ...] = ()  # accepted extensions; empty = nothing to upload
+    fields: tuple[Field, ...] = ()
+    hint: str = ""
+    handled_by: str | None = None
+
+    @property
+    def needs_expiry(self) -> bool:
+        return any(f.key == EXPIRY_KEY for f in self.fields)
+
+    def to_dict(self) -> dict:
+        return {
+            "file_types": [FILE_TYPE_NAMES[t] for t in self.file_types],
+            "fields": [{"key": f.key, "label": f.label, "kind": f.kind, "required": f.required, "cols": f.cols, "placeholder": f.placeholder} for f in self.fields],
+            "hint": self.hint,
+        }
+
+
+PDF, PDF_OR_JPEG = ("pdf",), ("pdf", "jpg")
+
+DOC_SPECS: dict[str, DocSpec] = {
+    "i20": DocSpec("Current I-20", "03_Work_Authorization", PDF),
+    "dso_contact": DocSpec(
+        "DSO contact information",
+        "03_Work_Authorization",
+        fields=(Field("name", "Name", cols=2), Field("email", "Email", "email", cols=2), Field("phone", "Phone", "tel", cols=2)),
+        hint="Your Designated School Official (DSO) at your university.",
+    ),
+    "work_authorization": DocSpec(
+        "Work authorization (front and back)",
+        "03_Work_Authorization",
+        PDF,
+        fields=(Field("start_date", "Start date", "date"), Field(EXPIRY_KEY, "Expiry date", "date")),
+        hint="Upload one PDF with both the front and the back of the card.",
+    ),
+    "masters_degree": DocSpec("Master's degree certificate", "07_Education", PDF_OR_JPEG),
+    "masters_transcripts": DocSpec("Master's degree transcripts", "07_Education", PDF_OR_JPEG),
+    "ssn": DocSpec("SSN card (soft copy)", "02_Identity", PDF_OR_JPEG),
+    "visa_stamp": DocSpec("Visa stamp in your passport", "03_Work_Authorization", PDF_OR_JPEG),
+    "entry_exit_stamp": DocSpec(
+        "Entry/exit stamp in your passport",
+        "03_Work_Authorization",
+        PDF_OR_JPEG,
+        hint="The round or rectangular stamp, in red or blue, from when you departed.",
+    ),
+    "job_details": DocSpec(
+        "Job title and generic job duties",
+        "04_Offer",
+        fields=(
+            Field("job_title", "Job title"),
+            Field("job_duties", "Generic job duties", "textarea", placeholder="One duty per line, 6 to 7 points"),
+        ),
+    ),
+    "passport": DocSpec(
+        "Passport",
+        "02_Identity",
+        PDF_OR_JPEG,
+        fields=(Field(EXPIRY_KEY, "Expiry date", "date"), Field("date_of_birth", "Date of birth", "date")),
+    ),
+    "contact_number": DocSpec("Contact number", "06_Correspondence", fields=(Field("phone", "Phone number", "tel", cols=3),)),
+    "current_address": DocSpec(
+        "Current address",
+        "06_Correspondence",
+        fields=(
+            Field("street", "Street", cols=4),
+            Field("apt", "Apt #", required=False, cols=2),
+            Field("city", "City", cols=2),
+            Field("state", "State", cols=2),
+            Field("zip", "ZIP code", "zip", cols=2),
+        ),
+    ),
 }
 
-WORK_AUTH_DOCS = {
-    "US Citizen": ["photo_id"],
-    "Green Card": ["photo_id", "green_card"],
-    "GC EAD": ["photo_id", "ead_card"],
-    "H-1B": ["passport", "work_permit_notice", "travel_record"],
-    "H-4 EAD": ["passport", "ead_card"],
-    "L-2 EAD": ["passport", "ead_card"],
-    "OPT EAD": ["passport", "ead_card"],
-    "STEM OPT EAD": ["passport", "ead_card", "training_plan"],
-    "TN": ["passport", "tn_letter", "travel_record"],
-}
+CHECKLIST = list(DOC_SPECS)
 
-TYPE_DOCS = {"W-2": ["w4", "direct_deposit"], "C2C": ["w9", "vendor_agreement", "coi"]}
+
+def spec_for(item: DocumentItem) -> DocSpec:
+    """The item's spec. Items from the earlier checklist (e.g. resume, photo ID) fall back to a plain upload."""
+    spec = DOC_SPECS.get(item.doc_type)
+    if spec:
+        return spec
+    types = ("pdf", "jpg", "png", "docx") if item.doc_type == "resume" else ("pdf", "jpg", "png")
+    fields = (Field(EXPIRY_KEY, "Expiry date", "date"),) if item.needs_expiry else ()
+    return DocSpec(item.label, item.folder, types, fields, handled_by=item.handled_by)
 
 
 class DocumentRuleError(Exception):
@@ -65,20 +139,7 @@ class DocumentRuleError(Exception):
 
 
 def build_checklist(c: Candidate) -> list[str]:
-    if not c.work_authorization:
-        raise DocumentRuleError("Work authorization must be captured before requesting documents")
-    if c.preferred_type not in ("W-2", "C2C"):
-        raise DocumentRuleError("Confirm W-2 or C2C before requesting documents (payroll forms depend on it)")
-    docs = ["resume"]
-    docs += WORK_AUTH_DOCS.get(c.work_authorization, ["passport"])
-    docs += ["offer_letter"]
-    docs += TYPE_DOCS[c.preferred_type]
-    seen, out = set(), []
-    for d in docs:
-        if d not in seen:
-            seen.add(d)
-            out.append(d)
-    return out
+    return list(CHECKLIST)
 
 
 def ensure_folder(db: Session, c: Candidate) -> CandidateFolder:
@@ -118,13 +179,19 @@ def create_request(db: Session, c: Candidate, user_id: int | None = None, send: 
     db.add(req)
     db.flush()
     for d in docs:
-        label, folder, exp, handled = DOC_TYPES[d]
-        db.add(DocumentItem(request_id=req.id, candidate_id=c.id, doc_type=d, label=label, folder=folder, needs_expiry=exp, handled_by=handled, required=True))
+        db.add(new_item(req, c, d))
     db.flush()
     audit(db, "documents.requested", "candidate", c.id, user_id, {"docs": docs})
     if send:
         send_request_email(db, c, req, "doc_request")
     return req
+
+
+def new_item(req: DocumentRequest, c: Candidate, doc_type: str) -> DocumentItem:
+    spec = DOC_SPECS[doc_type]
+    return DocumentItem(
+        request_id=req.id, candidate_id=c.id, doc_type=doc_type, label=spec.label, folder=spec.folder, needs_expiry=spec.needs_expiry, handled_by=spec.handled_by, required=True
+    )
 
 
 def _checklist_text(items: list[DocumentItem]) -> str:
@@ -152,55 +219,120 @@ def send_request_email(db: Session, c: Candidate, req: DocumentRequest, template
 
 
 # ---------------------------------------------------------------------------
-# Upload + validation
+# Submission + validation
 # ---------------------------------------------------------------------------
-def validate_upload(db: Session, item: DocumentItem, filename: str, content_type: str, size: int, expiry: date | None) -> dict:
-    errors, warnings = [], []
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+ZIP_RE = re.compile(r"^\d{5}(-\d{4})?$")
+BULLET_RE = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s*")
+
+
+def duty_points(text: str) -> list[str]:
+    """Job duties typed one per line, without any bullet or number prefix."""
+    return [p for p in (BULLET_RE.sub("", line).strip() for line in text.splitlines()) if p]
+
+
+def _validate_file(db: Session, spec: DocSpec, content_type: str, size: int, errors: list[str]) -> None:
     max_mb = float(get_setting(db, "documents.max_file_mb"))
-    if content_type not in ALLOWED_TYPES:
-        errors.append("File type not accepted (PDF, JPG, PNG or DOCX only)")
-    elif item.doc_type != "resume" and ALLOWED_TYPES[content_type] == "docx":
-        errors.append("Please upload a PDF or image for this document")
+    if ALLOWED_TYPES.get(content_type) not in spec.file_types:
+        errors.append(f"File type not accepted ({' or '.join(FILE_TYPE_NAMES[t] for t in spec.file_types)} only)")
     if size > max_mb * 1024 * 1024:
         errors.append(f"File is larger than {max_mb:g} MB")
     if size < 1024:
         errors.append("File looks empty or unreadable")
-    if item.needs_expiry:
-        if not expiry:
-            errors.append("Please enter the document's expiry date")
-        else:
-            today = to_local(now()).date()
-            if expiry <= today:
-                errors.append("This document has expired")
-            elif expiry <= today + timedelta(days=int(get_setting(db, "documents.expiry_warning_days"))):
-                warnings.append(f"Expires soon ({expiry:%b %d, %Y})")
-    return {"ok": not errors, "errors": errors, "warnings": warnings}
 
 
-def store_upload(db: Session, item: DocumentItem, filename: str, content_type: str, data: bytes, expiry: date | None) -> dict:
+def _validate_fields(db: Session, spec: DocSpec, raw: dict, errors: list[str], warnings: list[str]) -> dict:
+    values: dict[str, str] = {}
+    dates: dict[str, date] = {}
+    today = to_local(now()).date()
+    for f in spec.fields:
+        v = str(raw.get(f.key) or "").strip()
+        if len(v) > (3000 if f.kind == "textarea" else 200):
+            errors.append(f"{f.label} is too long")
+            continue
+        values[f.key] = v
+        if not v:
+            if f.required:
+                errors.append("Please enter the document's expiry date" if f.key == EXPIRY_KEY else f"Please enter the {f.label.lower()}")
+            continue
+        if f.kind == "email" and not EMAIL_RE.match(v):
+            errors.append(f"{f.label} doesn't look like an email address")
+        elif f.kind == "tel" and not 10 <= len(re.sub(r"\D", "", v)) <= 15:
+            errors.append(f"{f.label} should have 10 to 15 digits")
+        elif f.kind == "zip" and not ZIP_RE.match(v):
+            errors.append(f"{f.label} should be 5 digits (or ZIP+4)")
+        elif f.kind == "date":
+            try:
+                dates[f.key] = date.fromisoformat(v)
+            except ValueError:
+                errors.append(f"{f.label} must be a date (YYYY-MM-DD)")
+        elif f.key == "job_duties":
+            n = len(duty_points(v))
+            if n < JOB_DUTIES_MIN:
+                errors.append(f"Please list at least {JOB_DUTIES_MIN} job duties, one per line ({n} so far)")
+            elif n > JOB_DUTIES_MAX:
+                warnings.append(f"{n} job duties listed; {JOB_DUTIES_MIN} to {JOB_DUTIES_MAX} is usually enough")
+    exp = dates.get(EXPIRY_KEY)
+    if exp:
+        if exp <= today:
+            errors.append("This document has expired")
+        elif exp <= today + timedelta(days=int(get_setting(db, "documents.expiry_warning_days"))):
+            warnings.append(f"Expires soon ({exp:%b %d, %Y})")
+    start = dates.get("start_date")
+    if start and exp and start >= exp:
+        errors.append("Start date must be before the expiry date")
+    dob = dates.get("date_of_birth")
+    if dob and dob >= today:
+        errors.append("Date of birth must be in the past")
+    return values
+
+
+def validate_submission(db: Session, item: DocumentItem, fields: dict | None, content_type: str | None = None, size: int | None = None) -> tuple[dict, dict]:
+    """Returns (result, cleaned field values). A file is required until one has been stored for the item."""
+    spec = spec_for(item)
+    errors: list[str] = []
+    warnings: list[str] = []
+    if spec.file_types:
+        if size is not None:
+            _validate_file(db, spec, content_type or "", size, errors)
+        elif not item.storage_key:
+            errors.append("Please choose a file to upload")
+    elif size is not None:
+        errors.append("No file is needed for this item")
+    values = _validate_fields(db, spec, fields or {}, errors, warnings)
+    return {"ok": not errors, "errors": errors, "warnings": warnings}, values
+
+
+def submit_item(
+    db: Session, item: DocumentItem, fields: dict | None = None, filename: str | None = None, content_type: str | None = None, data: bytes | None = None
+) -> dict:
+    """Store a candidate's file and/or typed fields for one checklist item. Nothing is saved if validation fails."""
     req = db.get(DocumentRequest, item.request_id)
     if req.status == "cancelled" or aware(req.expires_at) < now():
         raise DocumentRuleError("This upload link has expired. Please ask your recruiter for a new one.")
-    result = validate_upload(db, item, filename, content_type, len(data), expiry)
+    result, values = validate_submission(db, item, fields, content_type, len(data) if data is not None else None)
     if not result["ok"]:
-        item.status = "rejected" if item.status != "verified" else item.status
-        item.validation = result
-        db.flush()
         return result
-    folder = ensure_folder(db, db.get(Candidate, item.candidate_id))
-    ext = ALLOWED_TYPES[content_type]
-    key = f"{folder.path}/{item.folder}/{item.doc_type}-{now():%Y%m%d%H%M%S}.{ext}"
-    get_storage().put(key, data)
-    item.storage_key = key
-    item.filename = filename[:250]
-    item.content_type = content_type
-    item.size_bytes = len(data)
-    item.expiry_date = expiry
+    if data is not None:
+        folder = ensure_folder(db, db.get(Candidate, item.candidate_id))
+        key = f"{folder.path}/{item.folder}/{item.doc_type}-{now():%Y%m%d%H%M%S}.{ALLOWED_TYPES[content_type or '']}"
+        get_storage().put(key, data)
+        item.storage_key = key
+        item.filename = (filename or "upload")[:250]
+        item.content_type = content_type
+        item.size_bytes = len(data)
+    if spec_for(item).fields:
+        item.field_values = values
+        item.expiry_date = date.fromisoformat(values[EXPIRY_KEY]) if values.get(EXPIRY_KEY) else None
+        from .profile import sync_from_document
+
+        sync_from_document(db.get(Candidate, item.candidate_id), item.doc_type, values)
     item.status = "uploaded"
     item.uploaded_at = now()
+    item.review_note = ""
     item.validation = result
-    db.add(Interaction(candidate_id=item.candidate_id, type="document", subject=f"Uploaded: {item.label}", meta={"item_id": item.id}))
-    audit(db, "document.uploaded", "document", item.id, None, {"candidate_id": item.candidate_id, "doc_type": item.doc_type})
+    db.add(Interaction(candidate_id=item.candidate_id, type="document", subject=f"Submitted: {item.label}", meta={"item_id": item.id}))
+    audit(db, "document.uploaded", "document", item.id, None, {"candidate_id": item.candidate_id, "doc_type": item.doc_type, "file": data is not None})
     db.flush()
     from .events import emit
 

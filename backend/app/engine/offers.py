@@ -16,7 +16,7 @@ from ..config import get_settings
 from ..models import Candidate, Interaction, OfferLetter, User
 from ..settings_store import get_setting
 from ..storage import get_storage
-from ..util import now, sign, unsign
+from ..util import now, sign, to_local, unsign
 from .documents import ensure_folder
 
 APPROVER_ROLES = ("payroll",)
@@ -208,6 +208,9 @@ def send_to_candidate(db: Session, o: OfferLetter, user: User, message: str = ""
     o.sent_to = c.email
     o.email_id = rec.id
     c.last_contact_at = now()
+    # Employment starts on the day the offer letter goes out, unless Onboarding has already set a start date.
+    if not c.employment_start_date:
+        c.employment_start_date = to_local(o.sent_at).date()
     db.add(Interaction(candidate_id=c.id, user_id=user.id, type="offer_letter", direction="out", subject=f"Offer letter emailed to {c.email}", body=message, meta={"offer_id": o.id, "email_id": rec.id}, occurred_at=now()))
     audit(db, "offer.sent", "candidate", c.id, user.id, {"offer_id": o.id, "email_id": rec.id, "to": c.email})
     if c.owner_id and c.owner_id != user.id:

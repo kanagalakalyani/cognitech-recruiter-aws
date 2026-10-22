@@ -75,3 +75,6 @@ export function initials(name?: string | null) {
     .toUpperCase();
 }
 export const humanize = (s: string) => s.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+
+// Keep in sync with WORK_AUTHORIZATIONS in backend/app/constants.py
+export const WORK_AUTHORIZATIONS = ["CPT", "H-1B", "OPT", "STEM OPT", "US Citizen"];

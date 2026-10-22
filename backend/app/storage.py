@@ -24,6 +24,15 @@ def _fernet() -> Fernet:
     return Fernet(key)
 
 
+def encrypt_text(value: str) -> str:
+    """Encrypt a short sensitive value (e.g. an SSN) for storage in the database."""
+    return _fernet().encrypt(value.encode()).decode()
+
+
+def decrypt_text(token: str) -> str:
+    return _fernet().decrypt(token.encode()).decode()
+
+
 class Storage:
     def put(self, key: str, data: bytes) -> str:  # pragma: no cover - interface
         raise NotImplementedError

@@ -73,6 +73,7 @@ def create_all():
     engine = get_engine()
     Base.metadata.create_all(engine)
     _add_missing_columns(engine)
+    _rename_work_authorizations(engine)
 
 
 def _add_missing_columns(engine) -> None:
@@ -94,3 +95,19 @@ def _add_missing_columns(engine) -> None:
                     continue
                 ddl_type = col.type.compile(dialect=engine.dialect)
                 conn.execute(text(f'ALTER TABLE {table.name} ADD COLUMN "{col.name}" {ddl_type}'))
+
+
+def _rename_work_authorizations(engine) -> None:
+    """Rename work authorizations stored under an earlier name (e.g. "OPT EAD" -> "OPT"). Safe to run on every start."""
+    from sqlalchemy import select, update
+
+    from .constants import WORK_AUTH_RENAMES
+    from .models import Candidate, Requirement
+
+    with engine.begin() as conn:
+        for old, new in WORK_AUTH_RENAMES.items():
+            conn.execute(update(Candidate).where(Candidate.work_authorization == old).values(work_authorization=new))
+        for rid, accepted in conn.execute(select(Requirement.id, Requirement.accepted_work_auth)).all():
+            renamed = list(dict.fromkeys(WORK_AUTH_RENAMES.get(a, a) for a in accepted or []))
+            if renamed != (accepted or []):
+                conn.execute(update(Requirement).where(Requirement.id == rid).values(accepted_work_auth=renamed))

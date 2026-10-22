@@ -130,18 +130,14 @@ QUALIFICATION_FIELDS = [
 ]
 REQUIRED_FOR_QUALIFIED = ["skills", "years_experience", "location", "work_authorization", "availability", "preferred_type"]
 
-WORK_AUTHORIZATIONS = [
-    "US Citizen",
-    "Green Card",
-    "GC EAD",
-    "H-1B",
-    "H-4 EAD",
-    "L-2 EAD",
-    "OPT EAD",
-    "STEM OPT EAD",
-    "TN",
-    "Other",
-]
+WORK_AUTHORIZATIONS = ["CPT", "H-1B", "OPT", "STEM OPT", "US Citizen"]
+# Earlier names for the same authorizations; existing records are renamed on startup
+WORK_AUTH_RENAMES = {"OPT EAD": "OPT", "STEM OPT EAD": "STEM OPT"}
+
+# Payroll, Onboarding, Immigration and Marketing see the employee roster: everyone from the Onboarding
+# stage onward, plus anyone with an employment start date. They can open any candidate on it.
+ROSTER_ROLES = ("payroll", "onboarding", "immigration", "marketing")
+ROSTER_STAGES = ("onboarding", "marketing_pipeline", "placed")
 EMPLOYMENT_TYPES = ["W-2", "C2C", "Either"]
 WORK_ARRANGEMENTS = ["Remote", "Hybrid", "Onsite", "Flexible"]
 SOURCES = ["LinkedIn", "Job Posting", "Cold Call", "Cold Email", "Recruitment Post", "Referral", "Database", "Other"]

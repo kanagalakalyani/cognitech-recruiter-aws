@@ -1,8 +1,8 @@
 """Offer letters: Onboarding uploads a PDF once, Payroll approves it, Onboarding emails it to the candidate."""
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from app.models import Interaction, OfferLetter, OutboundEmail, Ticket
-from app.util import now
+from app.util import now, to_local
 
 PDF = b"%PDF-1.4\n" + b"0" * 2048 + b"\n%%EOF"
 
@@ -162,6 +162,9 @@ def test_send_approved_offer_letter_to_candidate_with_pdf_attached(client, auth,
     assert "Your start date is in the letter." in e.text
     d = client.get(f"/api/candidates/{c.id}", headers=h).json()
     assert d["offer_letters"][0]["sent_by_name"] == users["onboarding"].name
+    # Employment starts the day the offer letter is sent.
+    sent_day = to_local(datetime.fromisoformat(r.json()["sent_at"])).date().isoformat()
+    assert d["candidate"]["employment_start_date"] == sent_day and d["profile"]["employment_status"] == "active"
 
     # Sending twice is refused.
     r = client.post(f"/api/candidates/{c.id}/offer-letters/{oid}/send", json={}, headers=h)

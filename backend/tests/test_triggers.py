@@ -22,7 +22,7 @@ from app.models import (
     WorkflowRun,
 )
 from app.util import now
-from tests.conftest import grant_consent
+from tests.conftest import fill_item, grant_consent
 
 
 def test_candidate_created_triggers_match_scoring(db, make_requirement, users):
@@ -125,21 +125,26 @@ def test_full_consent_to_documents_flow(db, make_candidate):
     emit(db, "consent.recorded", candidate_id=c.id)
     assert c.stage == "docs_requested"
     req = db.query(DocumentRequest).filter_by(candidate_id=c.id).one()
-    types = [i.doc_type for i in req.items]
-    assert types == ["resume", "passport", "work_permit_notice", "travel_record", "offer_letter", "w9", "vendor_agreement", "coi"]
-    assert "w4" not in types  # payroll forms depend on W-2 vs C2C
+    from app.engine.documents import CHECKLIST
+
+    assert [i.doc_type for i in req.items] == CHECKLIST
     mails = db.query(OutboundEmail).filter_by(candidate_id=c.id).all()
     assert any("checklist" in m.subject.lower() and m.status == "sent" for m in mails)
 
 
-def test_documents_request_checklist_us_citizen_w2(db, make_candidate):
+def test_documents_checklist_is_the_same_for_every_candidate(db, make_candidate):
     from app.engine.documents import build_checklist
 
     c = make_candidate(work_authorization="US Citizen", preferred_type="W-2")
-    assert build_checklist(c) == ["resume", "photo_id", "offer_letter", "w4", "direct_deposit"]
-    c.work_authorization = "STEM OPT EAD"
-    items = build_checklist(c)
-    assert "training_plan" in items and "ead_card" in items
+    expected = [
+        "i20", "dso_contact", "work_authorization", "masters_degree", "masters_transcripts", "ssn", "visa_stamp",
+        "entry_exit_stamp", "job_details", "passport", "contact_number", "current_address",
+    ]
+    assert build_checklist(c) == expected
+    c.work_authorization, c.preferred_type = "STEM OPT", "C2C"
+    assert build_checklist(c) == expected
+    c.work_authorization, c.preferred_type = "", ""
+    assert build_checklist(c) == expected
 
 
 def test_documents_complete_then_verified_moves_to_onboarding(db, make_candidate, users):
@@ -149,11 +154,9 @@ def test_documents_complete_then_verified_moves_to_onboarding(db, make_candidate
     grant_consent(db, c)
     emit(db, "consent.recorded", candidate_id=c.id)
     req = db.query(DocumentRequest).filter_by(candidate_id=c.id).one()
-    pdf = b"%PDF-1.4 test" + b" " * 2000
     for item in req.items:
-        exp = (now() + timedelta(days=400)).date() if item.needs_expiry else None
-        res = documents.store_upload(db, item, f"{item.doc_type}.pdf", "application/pdf", pdf, exp)
-        assert res["ok"], res
+        res = fill_item(db, item)
+        assert res["ok"], (item.doc_type, res)
     assert req.status == "complete"
     assert c.stage == "docs_received"
     t = db.query(Ticket).filter_by(candidate_id=c.id, team="onboarding").one()

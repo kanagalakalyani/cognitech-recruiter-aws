@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
   ArrowRightLeft,
   BellPlus,
+  Briefcase,
   Check,
   CheckCircle2,
   Circle,
@@ -23,17 +24,22 @@ import {
   Upload,
   Sparkles,
   TicketCheck,
+  UserRound,
   XCircle,
 } from "lucide-react";
 import { DraftCard } from "../components/DraftCard";
 import { Avatar, Badge, Button, Card, cx, Empty, ErrorBox, Field, Loading, Modal, ScoreBadge, StageBadge, Tabs, useToast } from "../components/ui";
-import { api, errMsg, getToken, patch, post } from "../lib/api";
+import { api, errMsg, getToken, patch, post, put } from "../lib/api";
 import { isStaff, useAuth } from "../lib/auth";
-import { fmtDate, fmtDateTime, humanize, OUTCOMES, relTime, STAGE_LABELS, STAGE_ORDER, TEAM_LABELS } from "../lib/format";
+import { fmtDate, fmtDateTime, humanize, OUTCOMES, relTime, STAGE_LABELS, STAGE_ORDER, TEAM_LABELS, WORK_AUTHORIZATIONS } from "../lib/format";
 import { useApi } from "../lib/hooks";
 import { formatPhone } from "./Home";
 
-const WORK_AUTH = ["US Citizen", "Green Card", "GC EAD", "H-1B", "H-4 EAD", "L-2 EAD", "OPT EAD", "STEM OPT EAD", "TN", "Other"];
+// A record may still hold an older value (e.g. Green Card); keep it selectable so editing other fields doesn't clear it.
+const workAuthOptions = (current?: string) => (current && !WORK_AUTHORIZATIONS.includes(current) ? [current, ...WORK_AUTHORIZATIONS] : WORK_AUTHORIZATIONS);
+// Onboarding, Payroll and admins see the profile view of the candidate record; everyone else the original 18 fields.
+// Admins also get the original record below it, so they see all the data.
+const PROFILE_VIEW_ROLES = ["onboarding", "payroll", "admin"];
 const TYPES = ["W-2", "C2C", "Either"];
 const ARRANGEMENTS = ["Remote", "Hybrid", "Onsite", "Flexible"];
 const SOURCES = ["LinkedIn", "Job Posting", "Cold Call", "Cold Email", "Recruitment Post", "Referral", "Database", "Other"];
@@ -199,7 +205,15 @@ export default function Candidate360() {
         />
       </div>
       <div className="mt-4">
-        {tab === "overview" && <Overview data={data} meta={meta} users={users || []} staff={staff} reload={reload} />}
+        {tab === "overview" &&
+          (user && PROFILE_VIEW_ROLES.includes(user.role) ? (
+            <div className="space-y-4">
+              <ProfileOverview data={data} reload={reload} />
+              {user.role === "admin" && <Overview data={data} meta={meta} users={users || []} staff={staff} reload={reload} belowProfile />}
+            </div>
+          ) : (
+            <Overview data={data} meta={meta} users={users || []} staff={staff} reload={reload} />
+          ))}
         {tab === "call" && <CallGuide meta={meta} onLog={() => setModal("call")} staff={staff} />}
         {tab === "qualification" && <Qualification data={data} meta={meta} staff={staff} reload={reload} />}
         {tab === "process" && <ProcessConsent data={data} meta={meta} staff={staff} reload={reload} />}
@@ -294,7 +308,339 @@ function Gate({ ok, label }: { ok: boolean; label: string }) {
 }
 
 // ---------------------------------------------------------------------------
-function Overview({ data, meta, users, staff, reload }: any) {
+const ADDRESS_FIELDS: [string, string, string][] = [
+  ["street", "Street", "sm:col-span-4"],
+  ["apt", "Apt #", "sm:col-span-2"],
+  ["city", "City", "sm:col-span-2"],
+  ["state", "State", "sm:col-span-2"],
+  ["zip", "ZIP code", "sm:col-span-2"],
+];
+const EMPLOYMENT_STATUS: Record<string, { label: string; tone: string }> = {
+  active: { label: "Active", tone: "green" },
+  terminated: { label: "Terminated", tone: "red" },
+  not_started: { label: "Not started", tone: "gray" },
+};
+// Date-only values are read at midday so the local timezone can't shift them to the previous day.
+const showDate = (d?: string | null) => (d ? fmtDate(`${d}T12:00:00`, { month: "short", day: "numeric", year: "numeric" }) : null);
+const addressText = (a: Record<string, string> = {}) =>
+  [[a.street, a.apt && `Apt ${a.apt}`].filter(Boolean).join(", "), [a.city, [a.state, a.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ")].filter(Boolean).join(", ");
+
+function Info({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
+  return (
+    <div className={className}>
+      <dt className="text-xs text-slate-500">{label}</dt>
+      <dd className="text-sm mt-0.5 break-words">{children}</dd>
+    </div>
+  );
+}
+const dash = <span className="text-slate-400">—</span>;
+const tileTitle = (icon: ReactNode, label: string) => (
+  <span className="inline-flex items-center gap-2">
+    <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand-50 text-brand-700 dark:bg-brand-500/15 dark:text-brand-200">{icon}</span>
+    {label}
+  </span>
+);
+const restricted = (
+  <span className="inline-flex items-center gap-1 text-slate-400">
+    <Lock className="h-3 w-3" /> Restricted
+  </span>
+);
+
+/** Onboarding / Payroll candidate record: basic profile, employment details and extras. Only Onboarding and admins edit it. */
+function ProfileOverview({ data, reload }: any) {
+  const c = data.candidate;
+  const p = data.profile;
+  const { user } = useAuth();
+  const toast = useToast();
+  const canEdit = user?.role === "onboarding" || user?.role === "admin";
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState<any>({});
+  const [busy, setBusy] = useState(false);
+
+  function startEdit() {
+    setForm({
+      full_name: c.full_name || "",
+      phone: c.phone || "",
+      email: c.email || "",
+      address: { street: "", apt: "", city: "", state: "", zip: "", ...(p.address || {}) },
+      work_authorization: c.work_authorization || "",
+      ssn: p.ssn || "",
+      university: c.university || "",
+      passport_expiry_date: p.passport_expiry_date || "",
+      date_of_birth: p.date_of_birth || "",
+      employment_start_date: c.employment_start_date || "",
+      employment_end_date: c.employment_end_date || "",
+      dso_contact: { name: "", email: "", phone: "", ...(p.dso_contact || {}) },
+      job_role: p.job_role || "",
+      current_project_status: c.current_project_status || "",
+      linkedin_url: c.linkedin_url || "",
+      source: c.source || "",
+      skills: (c.skills || []).join(", "),
+    });
+    setEditing(true);
+  }
+
+  async function save() {
+    setBusy(true);
+    try {
+      const dates = ["passport_expiry_date", "date_of_birth", "employment_start_date", "employment_end_date"];
+      const body = Object.fromEntries(Object.entries(form).map(([k, v]) => [k, dates.includes(k) && !v ? null : v]));
+      await patch(`/api/candidates/${c.id}/profile`, body);
+      toast("success", "Candidate record saved");
+      setEditing(false);
+      reload();
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const set = (k: string) => (e: { target: { value: string } }) => setForm({ ...form, [k]: e.target.value });
+  const setIn = (group: string, k: string) => (e: { target: { value: string } }) => setForm({ ...form, [group]: { ...form[group], [k]: e.target.value } });
+  const text = (k: string, type = "text", placeholder?: string) => <input className="input" type={type} value={form[k] ?? ""} onChange={set(k)} placeholder={placeholder} />;
+  const status = EMPLOYMENT_STATUS[p.employment_status] || EMPLOYMENT_STATUS.not_started;
+  const statusBadge = <Badge tone={status.tone}>{status.label}</Badge>;
+  const sensitive = (v: ReactNode) => (p.pii_visible ? v || dash : restricted);
+  const dso = p.dso_contact || {};
+
+  return (
+    <div className="space-y-3">
+      {canEdit && (
+        <div className="flex justify-end gap-2">
+          {editing ? (
+            <>
+              <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
+                Cancel
+              </Button>
+              <Button size="sm" variant="primary" loading={busy} onClick={save}>
+                Save
+              </Button>
+            </>
+          ) : (
+            <Button size="sm" onClick={startEdit}>
+              Edit
+            </Button>
+          )}
+        </div>
+      )}
+      <Card title={tileTitle(<UserRound className="h-4 w-4" />, "Basic profile details")}>
+        {editing ? (
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <Field label="Name">{text("full_name")}</Field>
+            <Field label="Contact / phone no">{text("phone", "tel")}</Field>
+            <Field label="Email">{text("email", "email")}</Field>
+            <div className="sm:col-span-2">
+              <Field label="Address">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-6">
+                  {ADDRESS_FIELDS.map(([k, label, span]) => (
+                    <input key={k} className={cx("input", span)} placeholder={label} aria-label={label} value={form.address[k]} onChange={setIn("address", k)} />
+                  ))}
+                </div>
+              </Field>
+            </div>
+            <Field label="Status" hint="Follows the employment start and end dates">
+              {statusBadge}
+            </Field>
+            <Field label="Work authorization">
+              <Select value={form.work_authorization} onChange={(v) => setForm({ ...form, work_authorization: v })} options={workAuthOptions(c.work_authorization)} />
+            </Field>
+            <Field label="SSN number">{text("ssn", "text", "123-45-6789")}</Field>
+            <Field label="University">{text("university")}</Field>
+            <Field label="Passport expiry date">{text("passport_expiry_date", "date")}</Field>
+            <Field label="Date of birth">{text("date_of_birth", "date")}</Field>
+          </div>
+        ) : (
+          <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-3">
+            <Info label="Name">{c.full_name}</Info>
+            <Info label="Contact / phone no">{c.phone ? formatPhone(c.phone) : dash}</Info>
+            <Info label="Email">{c.email || dash}</Info>
+            <Info label="Address" className="sm:col-span-2">
+              {sensitive(addressText(p.address))}
+            </Info>
+            <Info label="Status">{statusBadge}</Info>
+            <Info label="Work authorization">{c.work_authorization || dash}</Info>
+            <Info label="SSN number">{p.ssn ? <span className="tabular">{p.ssn}</span> : dash}</Info>
+            <Info label="University">{c.university || dash}</Info>
+            <Info label="Passport expiry date">{sensitive(showDate(p.passport_expiry_date))}</Info>
+            <Info label="Date of birth">{sensitive(showDate(p.date_of_birth))}</Info>
+          </dl>
+        )}
+      </Card>
+
+      <div className="grid gap-4 lg:grid-cols-2 items-start">
+        <Card title={tileTitle(<Briefcase className="h-4 w-4" />, "Employment details")} subtitle="The start date is set when the offer letter is emailed to the candidate.">
+          {editing ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Start date" hint="Defaults to the offer letter send date">
+                  {text("employment_start_date", "date")}
+                </Field>
+                <Field label="End date" hint="Only if they were terminated">
+                  {text("employment_end_date", "date")}
+                </Field>
+              </div>
+              <Field label="DSO information">
+                <div className="space-y-2">
+                  <input className="input" placeholder="Name" aria-label="DSO name" value={form.dso_contact.name} onChange={setIn("dso_contact", "name")} />
+                  <input className="input" type="email" placeholder="Email" aria-label="DSO email" value={form.dso_contact.email} onChange={setIn("dso_contact", "email")} />
+                  <input className="input" type="tel" placeholder="Phone" aria-label="DSO phone" value={form.dso_contact.phone} onChange={setIn("dso_contact", "phone")} />
+                </div>
+              </Field>
+              <Field label="Job role">{text("job_role")}</Field>
+            </div>
+          ) : (
+            <dl className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <Info label="Start date">{showDate(c.employment_start_date) || dash}</Info>
+                <Info label="End date">{showDate(c.employment_end_date) || dash}</Info>
+              </div>
+              <Info label="DSO information">
+                {dso.name || dso.email || dso.phone ? (
+                  <>
+                    {dso.name && <div>{dso.name}</div>}
+                    {dso.email && <div className="text-slate-600 dark:text-slate-300">{dso.email}</div>}
+                    {dso.phone && <div className="text-slate-600 dark:text-slate-300 tabular">{dso.phone}</div>}
+                  </>
+                ) : (
+                  dash
+                )}
+              </Info>
+              <Info label="Job role">{p.job_role || dash}</Info>
+            </dl>
+          )}
+        </Card>
+
+        <Card title={tileTitle(<Sparkles className="h-4 w-4" />, "Extras")}>
+          {editing ? (
+            <div className="space-y-3">
+              <Field label="Project status">{text("current_project_status")}</Field>
+              <Field label="LinkedIn URL">{text("linkedin_url")}</Field>
+              <Field label="Sourced by">
+                <Select value={form.source} onChange={(v) => setForm({ ...form, source: v })} options={SOURCES.includes(c.source) || !c.source ? SOURCES : [c.source, ...SOURCES]} />
+              </Field>
+              <Field label="Primary skills" hint="Separate with commas">
+                {text("skills")}
+              </Field>
+            </div>
+          ) : (
+            <dl className="space-y-3">
+              <Info label="Project status">{c.current_project_status || dash}</Info>
+              <Info label="LinkedIn URL">
+                {c.linkedin_url ? (
+                  <a href={c.linkedin_url.startsWith("http") ? c.linkedin_url : `https://${c.linkedin_url}`} target="_blank" rel="noreferrer" className="text-brand-700 dark:text-brand-200 hover:underline">
+                    {c.linkedin_url}
+                  </a>
+                ) : (
+                  dash
+                )}
+              </Info>
+              <Info label="Sourced by">{c.source || dash}</Info>
+              <Info label="Primary skills">
+                {(c.skills || []).length ? (
+                  <div className="flex flex-wrap gap-1">
+                    {c.skills.map((s: string) => (
+                      <Badge key={s}>{s}</Badge>
+                    ))}
+                  </div>
+                ) : (
+                  dash
+                )}
+              </Info>
+            </dl>
+          )}
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+/** Employment start/end dates. Onboarding sets them; the end date is only for people who were terminated. */
+function Employment({ c, reload }: any) {
+  const { user } = useAuth();
+  const toast = useToast();
+  const canEdit = user?.role === "onboarding" || user?.role === "admin";
+  const [editing, setEditing] = useState(false);
+  const [start, setStart] = useState("");
+  const [end, setEnd] = useState("");
+  const [busy, setBusy] = useState(false);
+  const startDate = c.employment_start_date;
+  const endDate = c.employment_end_date;
+  // Only people on the employee roster (Onboarding stage onward, or already started) have employment dates.
+  if (!startDate && !["onboarding", "marketing_pipeline", "placed"].includes(c.stage)) return null;
+  const problem = end && !start ? "Set the start date before an end date." : start && end && end < start ? "End date can't be before the start date." : "";
+
+  async function save() {
+    setBusy(true);
+    try {
+      await patch(`/api/candidates/${c.id}/profile`, { employment_start_date: start || null, employment_end_date: end || null });
+      toast("success", "Employment dates saved");
+      setEditing(false);
+      reload();
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card
+      title="Employment"
+      actions={
+        <div className="flex items-center gap-2">
+          {endDate ? <Badge tone="red">Terminated</Badge> : startDate ? <Badge tone="green">Active</Badge> : <Badge>Not started</Badge>}
+          {canEdit && !editing && (
+            <Button
+              size="sm"
+              onClick={() => {
+                setStart(startDate || "");
+                setEnd(endDate || "");
+                setEditing(true);
+              }}
+            >
+              Edit
+            </Button>
+          )}
+        </div>
+      }
+    >
+      {editing ? (
+        <>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Start date">
+              <input type="date" className="input" value={start} onChange={(e) => setStart(e.target.value)} />
+            </Field>
+            <Field label="End date" hint="Only if they were terminated">
+              <input type="date" className="input" value={end} min={start || undefined} onChange={(e) => setEnd(e.target.value)} />
+            </Field>
+          </div>
+          {problem && <p className="mt-2 text-sm text-red-700 dark:text-red-300">{problem}</p>}
+          <div className="mt-3 flex justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
+              Cancel
+            </Button>
+            <Button size="sm" variant="primary" loading={busy} disabled={!!problem} onClick={save}>
+              Save
+            </Button>
+          </div>
+        </>
+      ) : (
+        <dl className="grid grid-cols-2 gap-x-6 gap-y-1">
+          <dt className="text-xs text-slate-500">Start date</dt>
+          <dt className="text-xs text-slate-500">End date</dt>
+          <dd className="text-sm">{showDate(startDate) || "—"}</dd>
+          <dd className="text-sm">{showDate(endDate) || "—"}</dd>
+        </dl>
+      )}
+    </Card>
+  );
+}
+
+// Fields the profile tiles already show; left out of the original record when it sits below them (admin view).
+const PROFILE_TILE_FIELDS = ["full_name", "email", "phone", "linkedin_url", "source", "skills", "current_project_status", "work_authorization"];
+
+function Overview({ data, meta, users, staff, reload, belowProfile }: any) {
   const c = data.candidate;
   const toast = useToast();
   const [editing, setEditing] = useState(false);
@@ -325,7 +671,7 @@ function Overview({ data, meta, users, staff, reload }: any) {
   const input = (k: string) => {
     const v = form[k] ?? "";
     const set = (val: any) => setForm({ ...form, [k]: val });
-    if (k === "work_authorization") return <Select value={v} onChange={set} options={WORK_AUTH} />;
+    if (k === "work_authorization") return <Select value={v} onChange={set} options={workAuthOptions(v)} />;
     if (k === "preferred_type") return <Select value={v} onChange={set} options={TYPES} />;
     if (k === "work_arrangement") return <Select value={v} onChange={set} options={ARRANGEMENTS} />;
     if (k === "source") return <Select value={v} onChange={set} options={SOURCES} />;
@@ -358,8 +704,8 @@ function Overview({ data, meta, users, staff, reload }: any) {
     <div className="grid gap-4 xl:grid-cols-3">
       <Card
         className="xl:col-span-2"
-        title="Candidate record (18 fields)"
-        subtitle="Kept current automatically from calls, emails, forms and uploads."
+        title={belowProfile ? "Recruiting details" : "Candidate record (18 fields)"}
+        subtitle={belowProfile ? "Pipeline, availability, compensation and ownership." : "Kept current automatically from calls, emails, forms and uploads."}
         actions={
           staff &&
           (editing ? (
@@ -379,7 +725,7 @@ function Overview({ data, meta, users, staff, reload }: any) {
         }
       >
         <dl className="grid sm:grid-cols-2 gap-x-6 gap-y-3">
-          {(meta.database_fields as [string, string][]).map(([k, label]) => (
+          {(meta.database_fields as [string, string][]).filter(([k]) => !belowProfile || !PROFILE_TILE_FIELDS.includes(k)).map(([k, label]) => (
             <div key={k}>
               <dt className="text-xs text-slate-500">{label}</dt>
               <dd className="text-sm mt-0.5">{editing && !["stage", "last_contact_at", "next_follow_up_at"].includes(k) ? input(k) : display(k)}</dd>
@@ -388,6 +734,7 @@ function Overview({ data, meta, users, staff, reload }: any) {
         </dl>
       </Card>
       <div className="space-y-4">
+        {!belowProfile && <Employment c={c} reload={reload} />}
         <Card title="Profile summary" subtitle="Read this before reaching out.">
           <div className="text-sm font-medium">{ps.headline}</div>
           {ps.education && <div className="text-xs text-slate-500 mt-0.5">{ps.education}</div>}
@@ -737,7 +1084,7 @@ function Qualification({ data, meta, staff, reload }: any) {
           {(meta.qualification_fields as [string, string][]).map(([k, label]) => (
             <Field key={k} label={`${label}${required.has(k) ? " *" : ""}`}>
               {k === "work_authorization" ? (
-                <Select value={form[k]} onChange={(v) => setForm({ ...form, [k]: v })} options={WORK_AUTH} />
+                <Select value={form[k]} onChange={(v) => setForm({ ...form, [k]: v })} options={workAuthOptions(form[k])} />
               ) : k === "preferred_type" ? (
                 <Select value={form[k]} onChange={(v) => setForm({ ...form, [k]: v })} options={TYPES} />
               ) : k === "work_arrangement" ? (
@@ -1175,6 +1522,38 @@ function OfferLetterFull({ data, reload }: any) {
   );
 }
 
+/** A checklist item's typed answers (DSO contact, address, passport dates, job duties, …). */
+function FieldValues({ fields, values }: { fields: { key: string; label: string; kind: string }[]; values: Record<string, string> }) {
+  const shown = fields.filter((f) => values[f.key]);
+  if (!shown.length) return null;
+  return (
+    <dl className="mt-1.5 grid gap-x-4 gap-y-1 text-xs sm:grid-cols-[auto_1fr]">
+      {shown.map((f) => (
+        <Fragment key={f.key}>
+          <dt className="text-slate-500">{f.label}</dt>
+          <dd className="text-slate-800 dark:text-slate-100 break-words">
+            {f.kind === "textarea" ? (
+              <ol className="list-decimal pl-4 space-y-0.5">
+                {values[f.key]
+                  .split("\n")
+                  .map((l) => l.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, "").trim())
+                  .filter(Boolean)
+                  .map((l, n) => (
+                    <li key={n}>{l}</li>
+                  ))}
+              </ol>
+            ) : f.kind === "date" ? (
+              fmtDate(`${values[f.key]}T12:00:00`, { month: "short", day: "numeric", year: "numeric" })
+            ) : (
+              values[f.key]
+            )}
+          </dd>
+        </Fragment>
+      ))}
+    </dl>
+  );
+}
+
 function Documents({ data, reload }: any) {
   const { user } = useAuth();
   const toast = useToast();
@@ -1214,7 +1593,7 @@ function Documents({ data, reload }: any) {
       <Card title="Documents" subtitle="Requested automatically once the process is explained, the comfort check is done and consent is recorded.">
         {preview?.items?.length ? (
           <>
-            <div className="text-sm mb-2">Based on {c.work_authorization} · {c.preferred_type}, the checklist will be:</div>
+            <div className="text-sm mb-2">Every candidate gets this checklist:</div>
             <ul className="text-sm list-disc pl-5 space-y-0.5">
               {preview.items.map((i: any) => (
                 <li key={i.doc_type}>{i.label}</li>
@@ -1259,21 +1638,23 @@ function Documents({ data, reload }: any) {
               <div className="flex-1 min-w-[12rem]">
                 <div className="text-sm">{i.label}</div>
                 <div className="text-[11px] text-slate-500">
-                  {humanize(i.status)}
+                  {i.status === "uploaded" && !i.file_types?.length ? "Submitted" : humanize(i.status)}
+                  {i.file_types?.length > 0 && ` · ${i.file_types.join(" or ")}`}
                   {i.filename && ` · ${i.filename}`}
-                  {i.expiry_date && ` · expires ${fmtDate(i.expiry_date, { month: "short", day: "numeric", year: "numeric" })}`}
+                  {i.expiry_date && ` · expires ${fmtDate(`${i.expiry_date}T12:00:00`, { month: "short", day: "numeric", year: "numeric" })}`}
                   {i.handled_by === "immigration" && " · coordinated by authorized team"}
                 </div>
                 {i.validation?.warnings?.length > 0 && <div className="text-[11px] text-amber-700 dark:text-amber-300">{i.validation.warnings.join("; ")}</div>}
                 {i.validation?.errors?.length > 0 && i.status === "rejected" && <div className="text-[11px] text-red-700 dark:text-red-300">{i.validation.errors.join("; ")}</div>}
                 {i.review_note && <div className="text-[11px] text-red-700 dark:text-red-300">Review note: {i.review_note}</div>}
+                {i.field_values && <FieldValues fields={i.fields || []} values={i.field_values} />}
               </div>
               {i.filename && canDownload && (
                 <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" />} onClick={() => download(i)}>
                   Open
                 </Button>
               )}
-              {canVerify && ["uploaded", "rejected", "verified"].includes(i.status) && i.filename && (
+              {canVerify && ["uploaded", "rejected", "verified"].includes(i.status) && i.uploaded_at && (
                 <>
                   {i.status !== "verified" && (
                     <Button size="sm" variant="success" onClick={() => verify(i, true)}>

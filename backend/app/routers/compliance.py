@@ -135,6 +135,7 @@ def purge(cid: int, db: Session = Depends(get_db), u: User = Depends(require_rol
                 pass
         item.storage_key = None
         item.filename = None
+        item.field_values = None
     for i in db.query(Interaction).filter_by(candidate_id=cid).all():
         i.body = ""
         i.subject = i.subject if i.type == "stage_change" else "[purged]"

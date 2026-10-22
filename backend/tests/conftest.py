@@ -68,9 +68,9 @@ def db(clock):
     events._depth = 0
     s = SessionLocal()
     from app.seed.run import seed_reference
-    from app.seed.sample_data import seed_users
+    from app.seed.sample_data import DEMO_USERS, seed_users
 
-    seed_users(s)
+    seed_users(s, DEMO_USERS)
     seed_reference(s)
     s.commit()
     yield s
@@ -181,3 +181,31 @@ def grant_consent(db, c, user_id=None):
     c.comfort_check = {"answers": [{"q": q, "answer": "yes"} for q in COMFORT_CHECK_QUESTIONS], "completed_at": now().isoformat(), "all_yes": True, "by": user_id}
     db.add(ConsentRecord(candidate_id=c.id, consent_type="proceed", status="granted", recorded_at=now()))
     db.flush()
+
+
+def fill_item(db, item, **overrides):
+    """Helper: submit a valid file and/or typed answers for one checklist item, the way the portal does."""
+    from datetime import timedelta
+
+    from app.engine import documents
+    from app.util import now
+
+    valid = {
+        "name": "Jordan Ellis",
+        "email": "dso@university.example",
+        "phone": "(555) 010-0199",
+        "start_date": (now() - timedelta(days=30)).date().isoformat(),
+        "expiry_date": (now() + timedelta(days=400)).date().isoformat(),
+        "job_title": "Software Engineer",
+        "job_duties": "\n".join(f"- duty {n}" for n in range(1, 7)),
+        "date_of_birth": "1995-01-01",
+        "street": "100 Example Street",
+        "city": "Dallas",
+        "state": "TX",
+        "zip": "75001",
+    }
+    spec = documents.spec_for(item)
+    values = {f.key: valid.get(f.key, "") for f in spec.fields} | overrides
+    if spec.file_types and not item.storage_key:
+        return documents.submit_item(db, item, values, f"{item.doc_type}.pdf", "application/pdf", b"%PDF-1.4 test" + b" " * 2000)
+    return documents.submit_item(db, item, values)

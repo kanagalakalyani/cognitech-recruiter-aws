@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from ..constants import COMFORT_CHECK_QUESTIONS, STAGES
 from ..engine import documents as docsvc
+from ..engine import profile as profile_svc
 from ..engine import matching
 from ..engine.outreach import create_draft
 from ..models import (
@@ -20,7 +21,6 @@ from ..models import (
     ComplianceFlag,
     ConsentRecord,
     DataQualitySnapshot,
-    DocumentItem,
     DocumentRequest,
     DuplicatePair,
     FollowUp,
@@ -39,7 +39,17 @@ from ..storage import get_storage
 from ..models import uid
 from ..util import body_hash, normalize_linkedin, now
 
+# Users seeded into the app: the same users as the live test server (recruiter-test.lanconic.com)
 USERS = [
+    ("Shravan", "shravan@dummy.com", "admin"),
+    ("Kalyani Kanagala", "kalyani@cognitek.example", "onboarding"),
+    ("Ravi Kiran", "ravi@cognitek.example", "payroll"),
+    ("Venkat Paramesh", "venky@cognitek.example", "onboarding"),
+    ("Varun Thota", "varun@cognitek.example", "recruiter"),
+]
+
+# One user per role (and three recruiters), used by the test suite
+DEMO_USERS = [
     ("Dana Whitfield", "dana.whitfield@cognitech.example", "ta_lead"),
     ("Priya Raman", "priya.raman@cognitech.example", "recruiter"),
     ("Marcus Bell", "marcus.bell@cognitech.example", "recruiter"),
@@ -73,7 +83,7 @@ CITIES = ["Dallas, TX", "Austin, TX", "Charlotte, NC", "Atlanta, GA", "Chicago, 
           "Columbus, OH", "Raleigh, NC", "Tampa, FL", "Denver, CO", "Edison, NJ", "Irving, TX", "Boston, MA"]
 UNIS = ["University of Texas at Dallas", "Arizona State University", "Northeastern University", "University of Illinois Chicago",
         "Georgia Institute of Technology", "University of North Carolina at Charlotte", "Stevens Institute of Technology", "Purdue University"]
-AUTHS = ["US Citizen", "Green Card", "H-1B", "H-4 EAD", "OPT EAD", "STEM OPT EAD", "GC EAD", "L-2 EAD"]
+AUTHS = ["US Citizen", "H-1B", "OPT", "STEM OPT", "CPT"]
 AVAIL = ["Immediate", "2 weeks", "1 month", "After current project (6 weeks)"]
 STATUS = ["Between projects", "On a project ending next month", "Employed full-time, open to change", "Completing master's program",
           "Currently on a contract through Q4"]
@@ -83,7 +93,7 @@ REQUIREMENTS = [
     ("Senior Java Microservices Engineer", "Northwind Financial", ["Java", "Spring Boot", "Microservices", "Kafka", "AWS"], "Charlotte, NC", "Hybrid", "W-2", "$65–72/hr", 6, "High", 5, []),
     ("Data Engineer (Snowflake / Airflow)", "Tailspin Logistics", ["Python", "SQL", "Airflow", "Snowflake", "dbt"], "Remote", "Remote", "Either", "$60–68/hr", 4, "High", 9, []),
     ("React / TypeScript Frontend Developer", "Fabrikam Retail", ["React", "TypeScript", "JavaScript", "GraphQL"], "Dallas, TX", "Onsite", "C2C", "$55–62/hr", 3, "Medium", 20, []),
-    ("DevOps Engineer — Kubernetes & Terraform", "Contoso Health", ["Kubernetes", "Terraform", "AWS", "Docker", "Jenkins"], "Remote", "Remote", "W-2", "$70–78/hr", 5, "Medium", 60, ["US Citizen", "Green Card", "GC EAD", "H-1B"]),
+    ("DevOps Engineer — Kubernetes & Terraform", "Contoso Health", ["Kubernetes", "Terraform", "AWS", "Docker", "Jenkins"], "Remote", "Remote", "W-2", "$70–78/hr", 5, "Medium", 60, ["US Citizen", "H-1B"]),
     ("ML Engineer (NLP / LLM)", "Adventure Works AI", ["Python", "Machine Learning", "NLP", "LLM", "PyTorch"], "Seattle, WA", "Hybrid", "Either", "$80–95/hr", 4, "High", 110, []),
     ("QA Automation Engineer", "Litware Insurance", ["Selenium", "Java", "Playwright", "REST"], "Columbus, OH", "Hybrid", "W-2", "$45–52/hr", 3, "Low", 200, []),
     (".NET Core Developer (Azure)", "Proseware Energy", [".NET", "C#", "Azure", "SQL"], "Irving, TX", "Onsite", "Either", "$58–64/hr", 5, "Medium", 300, []),
@@ -99,9 +109,9 @@ STAGE_PLAN = (
 TINY_PDF = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Count 0>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n" + b" " * 1200
 
 
-def seed_users(db: Session) -> dict[str, User]:
+def seed_users(db: Session, users: list[tuple[str, str, str]] = USERS) -> dict[str, User]:
     out = {}
-    for name, email, role in USERS:
+    for name, email, role in users:
         u = db.query(User).filter_by(email=email).one_or_none()
         if u is None:
             u = User(name=name, email=email, role=role)
@@ -111,17 +121,50 @@ def seed_users(db: Session) -> dict[str, User]:
     return out
 
 
+def _sample_field(key: str, c: Candidate, t) -> str:
+    """Fictional values for the typed checklist items."""
+    return {
+        "name": "Jordan Ellis",
+        "email": "dso@university.example",
+        "phone": "(555) 010-0199",
+        "start_date": date(t.year - 1, 7, 1).isoformat(),
+        "expiry_date": date(t.year + 3, 6, 30).isoformat(),
+        "job_title": "Software Engineer",
+        "job_duties": "\n".join(
+            f"{n}. {d}"
+            for n, d in enumerate(
+                [
+                    "Design and build backend services and APIs",
+                    "Write unit and integration tests",
+                    "Review code and pair with other engineers",
+                    "Troubleshoot and fix production issues",
+                    "Work with product owners to refine requirements",
+                    "Document designs and runbooks",
+                ],
+                1,
+            )
+        ),
+        "date_of_birth": date(t.year - 27, 3, 14).isoformat(),
+        "street": "100 Example Street",
+        "apt": "4B",
+        "city": (c.location or "Dallas, TX").split(",")[0],
+        "state": (c.location or "Dallas, TX").split(",")[-1].strip(),
+        "zip": "75001",
+    }.get(key, "")
+
+
 def seed_sample(db: Session) -> dict:
     rnd = random.Random(42)
     t = now()
     users = {u.email: u for u in db.query(User).all()}
     recruiters = [u for u in users.values() if u.role == "recruiter"]
-    lead = next(u for u in users.values() if u.role == "ta_lead")
+    if not recruiters:
+        return {"candidates": 0, "requirements": 0}
 
     reqs = []
     for i, (title, client, skills, loc, arr, et, rate, yrs, prio, hours_ago, auth) in enumerate(REQUIREMENTS):
         r = Requirement(title=title, client=client, skills=skills, location=loc, work_arrangement=arr, employment_type=et, rate=rate,
-                        min_years=yrs, priority=prio, accepted_work_auth=auth, owner_id=recruiters[i % 3].id,
+                        min_years=yrs, priority=prio, accepted_work_auth=auth, owner_id=recruiters[i % len(recruiters)].id,
                         description=f"{client} is looking for a {title.lower()}. Must-have: {', '.join(skills)}.",
                         created_at=t - timedelta(hours=hours_ago), source=["ats", "email_parser", "manual"][i % 3])
         db.add(r)
@@ -141,7 +184,7 @@ def seed_sample(db: Session) -> dict:
         pool, headline = ARCHETYPES[arche]
         skills = pool[:3] + rnd.sample(pool[3:], k=min(len(pool) - 3, rnd.randint(1, 3)))
         yrs = rnd.choice([2, 3, 4, 5, 6, 7, 8, 10, 12])
-        owner = recruiters[i % 3] if stage != "sourced" or i % 4 else None
+        owner = recruiters[i % len(recruiters)] if stage != "sourced" or i % 4 else None
         created = t - timedelta(days=rnd.randint(2, 120))
         grad = t.year - rnd.randint(1, 8)
         auth = rnd.choice(AUTHS)
@@ -250,6 +293,13 @@ def seed_sample(db: Session) -> dict:
 
     db.flush()
 
+    # Employment dates for people already working; one placed employee has since been terminated.
+    employed = [c for c in cands if c.stage in ("marketing_pipeline", "placed")]
+    for n, c in enumerate(employed):
+        c.employment_start_date = (t - timedelta(days=30 + 45 * n)).date()
+    if employed:
+        employed[-1].employment_end_date = (t - timedelta(days=10)).date()
+
     # Documents for doc stages.
     storage = get_storage()
     for idx, c in enumerate([c for c in cands if c.stage in ("docs_requested", "docs_received", "onboarding", "marketing_pipeline", "placed")]):
@@ -259,15 +309,19 @@ def seed_sample(db: Session) -> dict:
         db.add(req)
         db.flush()
         for n, d in enumerate(docsvc.build_checklist(c)):
-            label, fold, exp, handled = docsvc.DOC_TYPES[d]
-            item = DocumentItem(request_id=req.id, candidate_id=c.id, doc_type=d, label=label, folder=fold, needs_expiry=exp, handled_by=handled)
+            spec = docsvc.DOC_SPECS[d]
+            item = docsvc.new_item(req, c, d)
             uploaded = c.stage != "docs_requested" or n < 2
             if uploaded:
-                key = f"{folder.path}/{fold}/{d}-seed.pdf"
-                storage.put(key, TINY_PDF)
-                item.storage_key, item.filename, item.content_type, item.size_bytes = key, f"{d}.pdf", "application/pdf", len(TINY_PDF)
+                if spec.file_types:
+                    key = f"{folder.path}/{spec.folder}/{d}-seed.pdf"
+                    storage.put(key, TINY_PDF)
+                    item.storage_key, item.filename, item.content_type, item.size_bytes = key, f"{d}.pdf", "application/pdf", len(TINY_PDF)
+                if spec.fields:
+                    item.field_values = {f.key: _sample_field(f.key, c, t) for f in spec.fields}
+                    profile_svc.sync_from_document(c, d, item.field_values)
                 item.uploaded_at = t - timedelta(days=days_ago - 0.5)
-                item.expiry_date = date(t.year + 3, 6, 30) if exp else None
+                item.expiry_date = date(t.year + 3, 6, 30) if spec.needs_expiry else None
                 item.status = "verified" if c.stage in ("onboarding", "marketing_pipeline", "placed") else "uploaded"
                 item.validation = {"ok": True, "errors": [], "warnings": []}
             db.add(item)
@@ -333,11 +387,11 @@ def seed_sample(db: Session) -> dict:
         db.add(Ticket(team="onboarding", kind="document_verification", subject=f"Verify documents: {c.full_name}", description="All required documents uploaded and passed automated checks.",
                       candidate_id=c.id, sla_hours=24, due_at=t + timedelta(hours=14), created_at=t - timedelta(hours=10)))
     mk = Ticket(team="marketing", kind="recruitment_post", subject="LinkedIn post: Data Engineer (Snowflake / Airflow)", description="Remote data engineering role — please create a post.",
-                requested_by=recruiters[1].id, sla_hours=72, due_at=t + timedelta(hours=60), created_at=t - timedelta(hours=12))
+                requested_by=recruiters[1 % len(recruiters)].id, sla_hours=72, due_at=t + timedelta(hours=60), created_at=t - timedelta(hours=12))
     db.add(mk)
     db.flush()
     db.add(RecruitmentPost(title="We're hiring: Data Engineer (Snowflake / Airflow) — Remote", channel="LinkedIn", requirement_id=reqs[1].id, status="in_review", ticket_id=mk.id,
-                           requested_by=recruiters[1].id,
+                           requested_by=recruiters[1 % len(recruiters)].id,
                            body="Cognitech Technologies is hiring a Data Engineer to build modern data pipelines with Python, Airflow, Snowflake and dbt. Remote (US). Interested? Comment or message us.",
                            checklist={"accurate": True, "clear": True, "consistent_with_process": False, "no_pay_or_immigration_claims": True, "disclaimer": False}))
     db.flush()
@@ -355,14 +409,14 @@ def seed_sample(db: Session) -> dict:
 
     update_draft(db, bad, None, bad.body)
     db.add(ComplianceFlag(candidate_id=cands[25].id, user_id=recruiters[0].id, source_type="draft", source_id=str(bad.id), category="immigration", matched_text="H-1B", severity="block"))
-    db.add(ComplianceFlag(candidate_id=cands[26].id, user_id=recruiters[1].id, source_type="note", source_id="seed", category="pay_promise", matched_text="paid every two weeks", severity="review"))
+    db.add(ComplianceFlag(candidate_id=cands[26].id, user_id=recruiters[1 % len(recruiters)].id, source_type="note", source_id="seed", category="pay_promise", matched_text="paid every two weeks", severity="review"))
 
     # Habit flags for the manager queue.
     samples = [
         ("missed_follow_up", recruiters[0], cands[30], "Follow-up 'Contacted follow-up' overdue since last Tuesday"),
-        ("generic_message", recruiters[1], cands[31], "Cold email approved with no personal detail"),
-        ("pressuring_language", recruiters[2], cands[32], "'decide today' in a follow-up draft"),
-        ("stale_record", recruiters[1], cands[33], "No activity in 34 days"),
+        ("generic_message", recruiters[1 % len(recruiters)], cands[31], "Cold email approved with no personal detail"),
+        ("pressuring_language", recruiters[2 % len(recruiters)], cands[32], "'decide today' in a follow-up draft"),
+        ("stale_record", recruiters[1 % len(recruiters)], cands[33], "No activity in 34 days"),
         ("immigration_advice", recruiters[0], cands[25], "Immigration language in draft (blocked)"),
     ]
     for h, u, c, detail in samples:

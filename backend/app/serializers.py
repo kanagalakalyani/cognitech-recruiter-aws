@@ -53,6 +53,7 @@ def candidate_card(c) -> dict:
 
 
 def candidate_full(c) -> dict:
-    d = row(c, exclude={"resume_text"})
+    # Sensitive profile fields are served by engine.profile, which masks them by role.
+    d = row(c, exclude={"resume_text", "ssn_encrypted", "address", "date_of_birth", "passport_expiry_date"})
     d["stage_label"] = STAGE_LABELS.get(c.stage, c.stage)
     return d

@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from app.models import Candidate, DocumentItem, DocumentRequest, TaskItem, Ticket
 from app.util import now
-from tests.conftest import grant_consent
+from tests.conftest import fill_item, grant_consent
 
 
 def test_auth_required(client):
@@ -143,21 +143,31 @@ def test_portal_upload_is_encrypted_at_rest(client, db, make_candidate):
     db.commit()
     r = client.get(f"/api/public/portal/{req.token}")
     items = r.json()["items"]
-    resume = next(i for i in items if i["label"] == "Updated resume")
-    secret = b"%PDF-1.4 SECRET-RESUME-CONTENT" + b" " * 2000
-    r = client.post(f"/api/public/portal/{req.token}/items/{resume['id']}", files={"file": ("cv.pdf", secret, "application/pdf")})
+    i20 = next(i for i in items if i["label"] == "Current I-20")
+    assert i20["file_types"] == ["PDF"] and i20["fields"] == []
+    secret = b"%PDF-1.4 SECRET-I20-CONTENT" + b" " * 2000
+    r = client.post(f"/api/public/portal/{req.token}/items/{i20['id']}", files={"file": ("i20.pdf", secret, "application/pdf")})
     assert r.status_code == 200 and r.json()["ok"]
     db.expire_all()
-    item = db.get(DocumentItem, resume["id"])
+    item = db.get(DocumentItem, i20["id"])
     path = os.path.join(os.environ["STORAGE_PATH"], item.storage_key)
-    assert b"SECRET-RESUME-CONTENT" not in open(path, "rb").read()
+    assert b"SECRET-I20-CONTENT" not in open(path, "rb").read()
     from app.storage import get_storage
 
     assert get_storage().get(item.storage_key) == secret
     # bad type rejected
-    photo = next(i for i in items if "photo ID" in i["label"])
-    r = client.post(f"/api/public/portal/{req.token}/items/{photo['id']}", files={"file": ("x.exe", b"x" * 3000, "application/octet-stream")})
+    passport = next(i for i in items if i["label"] == "Passport")
+    assert [f["key"] for f in passport["fields"]] == ["expiry_date", "date_of_birth"]
+    r = client.post(f"/api/public/portal/{req.token}/items/{passport['id']}", files={"file": ("x.exe", b"x" * 3000, "application/octet-stream")})
     assert r.json()["ok"] is False
+    # typed answers only, no file
+    addr = next(i for i in items if i["label"] == "Current address")
+    answers = {"street": "100 Example Street", "apt": "", "city": "Dallas", "state": "TX", "zip": "75001"}
+    r = client.post(f"/api/public/portal/{req.token}/items/{addr['id']}", data={"fields": json.dumps(answers)})
+    assert r.status_code == 200 and r.json()["ok"], r.json()
+    again = next(i for i in client.get(f"/api/public/portal/{req.token}").json()["items"] if i["id"] == addr["id"])
+    assert again["status"] == "uploaded" and again["values"]["city"] == "Dallas"
+    assert client.post(f"/api/public/portal/{req.token}/items/{addr['id']}", data={"fields": "[1]"}).status_code == 422
     # expired link
     db.get(DocumentRequest, req.id).expires_at = now() - timedelta(minutes=1)
     db.commit()
@@ -172,8 +182,16 @@ def test_document_download_restricted_and_audited(client, auth, db, make_candida
     grant_consent(db, c)
     req = documents.create_request(db, c)
     item = req.items[0]
-    documents.store_upload(db, item, "cv.pdf", "application/pdf", b"%PDF" + b" " * 3000, None)
+    assert fill_item(db, item)["ok"]
+    dso = next(i for i in req.items if i.doc_type == "dso_contact")
+    assert fill_item(db, dso)["ok"]
     db.commit()
+    # Typed answers are only shown to people who may open the documents.
+    shown = {i["doc_type"]: i for i in client.get(f"/api/candidates/{c.id}", headers=auth("recruiter")).json()["documents"]["items"]}
+    assert "field_values" not in shown["dso_contact"] and shown["dso_contact"]["fields"]
+    token = client.post("/api/auth/login", json={"email": users["recruiters"][1].email}).json()["token"]
+    owner = {i["doc_type"]: i for i in client.get(f"/api/candidates/{c.id}", headers={"Authorization": f"Bearer {token}"}).json()["documents"]["items"]}
+    assert owner["dso_contact"]["field_values"]["email"] == "dso@university.example"
     assert client.get(f"/api/candidates/{c.id}/documents/{item.id}/download", headers=auth("recruiter")).status_code == 403  # not owner
     r = client.get(f"/api/candidates/{c.id}/documents/{item.id}/download", headers=auth("onboarding"))
     assert r.status_code == 403  # onboarding needs a ticket for this candidate

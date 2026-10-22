@@ -138,6 +138,16 @@ class Candidate(Base):
     preferred_type: Mapped[str] = mapped_column(String(20), default="")
     expected_compensation: Mapped[str] = mapped_column(String(80), default="")
     work_arrangement: Mapped[str] = mapped_column(String(20), default="")
+    # Employment dates, set by Onboarding; the end date is only set if they were terminated
+    employment_start_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    employment_end_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # --- profile details kept by Onboarding (also filled from the document checklist) ---
+    address: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # street, apt, city, state, zip
+    ssn_encrypted: Mapped[str | None] = mapped_column(String(300), nullable=True)  # Fernet token; never serialised
+    date_of_birth: Mapped[date | None] = mapped_column(Date, nullable=True)
+    passport_expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    dso_contact: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # name, email, phone
+    job_role: Mapped[str | None] = mapped_column(String(160), nullable=True)
     stage: Mapped[str] = mapped_column(String(30), default="sourced", index=True)
     last_contact_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     next_follow_up_at: Mapped[datetime | None] = mapped_column(TS, nullable=True, index=True)
@@ -429,6 +439,7 @@ class DocumentItem(Base):
     content_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
     size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    field_values: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # typed answers, e.g. DSO contact or address
     validation: Mapped[dict] = mapped_column(JSON, default=dict)
     uploaded_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     verified_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)

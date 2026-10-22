@@ -23,6 +23,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     create_all()
+    from .db import SessionLocal
+    from .engine.profile import backfill_profiles
+
+    with SessionLocal() as db:
+        backfill_profiles(db)
     stop = None
     if get_settings().embedded_worker:
         from .scheduler import start_embedded
