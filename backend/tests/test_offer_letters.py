@@ -245,3 +245,47 @@ def test_hold_from_email_link(client, auth, db, users, make_candidate):
     assert "Need start date confirmed" in page and "value=hold" not in page
     r = client.post(f"/api/public/offer-approval/{token}", data={"decision": "reject", "note": "Start date moved"})
     assert "rejected" in r.text
+
+
+def test_approval_request_is_a_payroll_ticket_in_the_delegation_center(client, auth, db, users, make_candidate):
+    from app.engine.offers import ensure_approval_tickets
+
+    c = _onboarding_candidate(db, make_candidate)
+    h = auth("onboarding")
+    oid = _upload(client, h, c.id).json()["id"]
+    client.post(f"/api/candidates/{c.id}/offer-letters/{oid}/submit", json={"approver_id": users["payroll"].id}, headers=h)
+    t = db.query(Ticket).filter_by(candidate_id=c.id, team="payroll", kind="offer_approval").one()
+    assert t.status == "open" and t.assignee_id == users["payroll"].id and t.requested_by == users["onboarding"].id
+    assert c.full_name in t.subject and "Rate $70/hr" in t.description
+    queue = client.get("/api/tickets?team=payroll&status=open,in_progress", headers=auth("payroll"))
+    assert queue.status_code == 200 and any(x["id"] == t.id for x in queue.json()["items"])
+
+    # Hold keeps it in Payroll's queue; approval resolves it.
+    client.post(f"/api/candidates/{c.id}/offer-letters/{oid}/decision", json={"decision": "hold", "note": "Waiting on rate"}, headers=auth("payroll"))
+    db.expire_all()
+    t = db.get(Ticket, t.id)
+    assert t.status == "in_progress" and "Waiting on rate" in t.resolution
+    client.post(f"/api/candidates/{c.id}/offer-letters/{oid}/decision", json={"decision": "approve"}, headers=auth("payroll"))
+    db.expire_all()
+    t = db.get(Ticket, t.id)
+    assert t.status == "resolved" and t.resolution == "Offer letter approved"
+
+    # Offer letters already waiting before this change get a ticket on startup.
+    c2 = _onboarding_candidate(db, make_candidate)
+    o = OfferLetter(candidate_id=c2.id, status="pending_approval", storage_key="x", filename="offer.pdf", uploaded_by=users["onboarding"].id,
+                    submitted_by=users["onboarding"].id, submitted_at=now(), approver_id=users["payroll"].id)
+    db.add(o)
+    db.commit()
+    ensure_approval_tickets(db)
+    ensure_approval_tickets(db)
+    assert db.query(Ticket).filter_by(candidate_id=c2.id, kind="offer_approval").count() == 1
+
+
+def test_rejected_offer_resolves_the_ticket(client, auth, db, users, make_candidate):
+    c = _onboarding_candidate(db, make_candidate)
+    h = auth("onboarding")
+    oid = _upload(client, h, c.id).json()["id"]
+    client.post(f"/api/candidates/{c.id}/offer-letters/{oid}/submit", json={"approver_id": users["payroll"].id}, headers=h)
+    client.post(f"/api/candidates/{c.id}/offer-letters/{oid}/decision", json={"decision": "reject", "note": "Wrong rate"}, headers=auth("payroll"))
+    t = db.query(Ticket).filter_by(candidate_id=c.id, kind="offer_approval").one()
+    assert t.status == "resolved" and t.resolution == "Offer letter rejected: Wrong rate"

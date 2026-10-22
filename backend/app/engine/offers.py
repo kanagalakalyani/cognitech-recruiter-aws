@@ -9,15 +9,19 @@ uploaded one time; a new version can only be uploaded after Payroll rejects it.
 """
 from __future__ import annotations
 
+from datetime import timedelta
+
 from sqlalchemy.orm import Session
 
 from ..audit import audit
 from ..config import get_settings
-from ..models import Candidate, Interaction, OfferLetter, User
+from ..constants import TEAMS
+from ..models import Candidate, Interaction, OfferLetter, Ticket, User
 from ..settings_store import get_setting
 from ..storage import get_storage
 from ..util import now, sign, to_local, unsign
 from .documents import ensure_folder
+from .tickets import create_ticket, resolve
 
 APPROVER_ROLES = ("payroll",)
 LINK_TTL_DAYS = 14
@@ -94,13 +98,53 @@ def submit(db: Session, o: OfferLetter, user: User, approver_id: int) -> OfferLe
     o.approver_id = approver.id
     db.flush()
     _email_approver(db, o, c, user, approver)
-    from .notify import notify
-
-    notify(db, f"Offer letter to approve: {c.full_name}", f"{user.name} submitted an offer letter for your approval.", user_ids=[approver.id], link=f"/candidates/{c.id}?tab=offer")
+    open_approval_ticket(db, o, c, user, approver)  # the ticket notifies the Payroll team
     db.add(Interaction(candidate_id=c.id, user_id=user.id, type="offer_letter", subject=f"Offer letter sent to {approver.name} for approval", meta={"offer_id": o.id}, occurred_at=now()))
     audit(db, "offer.submitted", "candidate", c.id, user.id, {"offer_id": o.id, "approver_id": approver.id})
     db.flush()
     return o
+
+
+APPROVAL_TICKET_KIND = "offer_approval"
+
+
+def approval_ticket(db: Session, o: OfferLetter) -> Ticket | None:
+    """The open Payroll ticket for this offer letter's approval, if any."""
+    return (
+        db.query(Ticket)
+        .filter(Ticket.candidate_id == o.candidate_id, Ticket.team == "payroll", Ticket.kind == APPROVAL_TICKET_KIND, Ticket.status != "resolved")
+        .order_by(Ticket.id.desc())
+        .first()
+    )
+
+
+def open_approval_ticket(db: Session, o: OfferLetter, c: Candidate, submitter: User | None, approver: User | None, quiet: bool = False) -> Ticket:
+    """Put the approval in the Delegation Center as a Payroll ticket assigned to the approver."""
+    notes = f"\n\nNotes from {submitter.name}: {o.notes}" if submitter and o.notes else ""
+    description = (
+        f"{submitter.name if submitter else 'Onboarding'} submitted the offer letter for {c.full_name} for approval"
+        f"{f' by {approver.name}' if approver else ''}. Open the candidate's Offer letter tab to approve, reject or put it on hold.{notes}"
+    )
+    if quiet:  # backfill: no notifications
+        sla = TEAMS["payroll"]["sla_hours"]
+        t = Ticket(team="payroll", kind=APPROVAL_TICKET_KIND, subject=f"Approve offer letter: {c.full_name}", description=description, candidate_id=c.id,
+                   requested_by=o.submitted_by, sla_hours=sla, due_at=(o.submitted_at or now()) + timedelta(hours=sla))
+        db.add(t)
+    else:
+        t = create_ticket(db, "payroll", APPROVAL_TICKET_KIND, f"Approve offer letter: {c.full_name}", description, candidate=c, requested_by=submitter.id if submitter else None)
+    t.assignee_id = approver.id if approver else None
+    db.flush()
+    return t
+
+
+def ensure_approval_tickets(db: Session) -> None:
+    """Offer letters waiting for Payroll from before approvals became tickets get one. Safe to run on every start."""
+    for o in db.query(OfferLetter).filter(OfferLetter.status.in_(["pending_approval", "on_hold"])).all():
+        if approval_ticket(db, o) is None:
+            t = open_approval_ticket(db, o, db.get(Candidate, o.candidate_id), db.get(User, o.submitted_by) if o.submitted_by else None, db.get(User, o.approver_id) if o.approver_id else None, quiet=True)
+            if o.status == "on_hold":
+                t.status, t.resolution = "in_progress", f"On hold: {o.decision_note}"
+    db.commit()
 
 
 def _email_approver(db: Session, o: OfferLetter, c: Candidate, submitter: User, approver: User) -> None:
@@ -156,6 +200,13 @@ def decide(db: Session, o: OfferLetter, decision: str, note: str, user: User | N
         )
     )
     audit(db, f"offer.{o.status}", "candidate", c.id, actor.id if actor else None, {"offer_id": o.id, "via": via, "note": o.decision_note})
+    t = approval_ticket(db, o)
+    if t:
+        outcome = f"Offer letter {verb}" + (f": {o.decision_note}" if o.decision_note else "")
+        if decision == "hold":
+            t.status, t.resolution = "in_progress", outcome  # stays in Payroll's queue
+        else:
+            resolve(db, t, outcome, actor.id if actor else None, notify_requester=False)  # the submitter is notified below
     if o.submitted_by:
         from .notify import notify
 

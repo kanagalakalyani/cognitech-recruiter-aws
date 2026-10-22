@@ -26,8 +26,11 @@ async def lifespan(app: FastAPI):
     from .db import SessionLocal
     from .engine.profile import backfill_profiles
 
+    from .engine.offers import ensure_approval_tickets
+
     with SessionLocal() as db:
         backfill_profiles(db)
+        ensure_approval_tickets(db)
     stop = None
     if get_settings().embedded_worker:
         from .scheduler import start_embedded
