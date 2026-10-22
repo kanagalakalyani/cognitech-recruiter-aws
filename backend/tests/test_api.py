@@ -186,21 +186,59 @@ def test_document_download_restricted_and_audited(client, auth, db, make_candida
     dso = next(i for i in req.items if i.doc_type == "dso_contact")
     assert fill_item(db, dso)["ok"]
     db.commit()
-    # Typed answers are only shown to people who may open the documents.
-    shown = {i["doc_type"]: i for i in client.get(f"/api/candidates/{c.id}", headers=auth("recruiter")).json()["documents"]["items"]}
-    assert "field_values" not in shown["dso_contact"] and shown["dso_contact"]["fields"]
+    # Recruiters, even the owner, don't see typed answers, the portal link or the folder, and can't open files.
     token = client.post("/api/auth/login", json={"email": users["recruiters"][1].email}).json()["token"]
-    owner = {i["doc_type"]: i for i in client.get(f"/api/candidates/{c.id}", headers={"Authorization": f"Bearer {token}"}).json()["documents"]["items"]}
-    assert owner["dso_contact"]["field_values"]["email"] == "dso@university.example"
-    assert client.get(f"/api/candidates/{c.id}/documents/{item.id}/download", headers=auth("recruiter")).status_code == 403  # not owner
+    owner_h = {"Authorization": f"Bearer {token}"}
+    docs = client.get(f"/api/candidates/{c.id}", headers=owner_h).json()["documents"]
+    shown = {i["doc_type"]: i for i in docs["items"]}
+    assert "field_values" not in shown["dso_contact"] and shown["dso_contact"]["fields"]
+    assert docs["portal_url"] is None and docs["folder"] is None
+    for h in (owner_h, auth("recruiter")):
+        assert client.get(f"/api/candidates/{c.id}/documents/{item.id}/download", headers=h).status_code == 403
     r = client.get(f"/api/candidates/{c.id}/documents/{item.id}/download", headers=auth("onboarding"))
     assert r.status_code == 403  # onboarding needs a ticket for this candidate
     db.add(Ticket(team="onboarding", kind="document_verification", subject="Verify", candidate_id=c.id, due_at=now() + timedelta(hours=24)))
     db.commit()
+    lead = client.get(f"/api/candidates/{c.id}", headers=auth("ta_lead")).json()["documents"]
+    assert lead["portal_url"] and {i["doc_type"]: i for i in lead["items"]}["dso_contact"]["field_values"]["email"] == "dso@university.example"
     r = client.get(f"/api/candidates/{c.id}/documents/{item.id}/download", headers=auth("onboarding"))
-    assert r.status_code == 200 and r.content.startswith(b"%PDF")
+    assert r.status_code == 200 and r.content.startswith(b"%PDF") and r.headers["content-disposition"].startswith("attachment")
+    r = client.get(f"/api/candidates/{c.id}/documents/{item.id}/download?view=true", headers=auth("onboarding"))
+    assert r.status_code == 200 and r.headers["content-disposition"].startswith("inline")
     db.expire_all()
     assert db.query(AuditLog).filter_by(action="document.downloaded").count() == 1
+    assert db.query(AuditLog).filter_by(action="document.viewed").count() == 1
+
+
+def test_onboarding_emails_missing_documents_with_the_link(client, auth, db, make_candidate):
+    from app.engine import documents
+    from app.models import OutboundEmail
+
+    c = make_candidate(stage="onboarding")
+    grant_consent(db, c)
+    req = documents.create_request(db, c)
+    i20 = next(i for i in req.items if i.doc_type == "i20")
+    assert fill_item(db, i20)["ok"]
+    req.expires_at = now() - timedelta(days=1)  # the link has expired
+    db.commit()
+    url = f"/api/candidates/{c.id}/documents/email-missing"
+    assert client.post(url, headers=auth("recruiter")).status_code == 403
+    assert client.post(url, headers=auth("payroll")).status_code == 403
+    r = client.post(url, headers=auth("onboarding"))
+    assert r.status_code == 200, r.text
+    assert "Current I-20" not in r.json()["items"] and "Passport" in r.json()["items"]
+    mail = db.query(OutboundEmail).filter_by(candidate_id=c.id).order_by(OutboundEmail.id.desc()).first()
+    assert "Passport" in mail.text and "Current I-20" not in mail.text and f"/portal/{req.token}" in mail.text
+    db.expire_all()
+    assert db.get(DocumentRequest, req.id).expires_at > now()  # link renewed
+    assert client.get(f"/api/public/portal/{req.token}").status_code == 200
+    # Nothing missing: refused.
+    for item in db.get(DocumentRequest, req.id).items:
+        if item.status == "missing":
+            assert fill_item(db, item)["ok"]
+    db.commit()
+    r = client.post(url, headers=auth("onboarding"))
+    assert r.status_code == 422 and "Nothing is missing" in r.json()["detail"]
 
 
 def test_webhooks_require_signature(client, db, make_requirement):

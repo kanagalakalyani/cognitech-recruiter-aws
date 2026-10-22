@@ -251,13 +251,14 @@ def get_360(cid: int, request: Request, db: Session = Depends(get_db), u: User =
         "sequences": [row(s) for s in db.query(Sequence).filter_by(candidate_id=cid).order_by(Sequence.id.desc()).all()],
         "documents": {
             "request": row(req) if req else None,
-            "portal_url": documents.portal_url(req) if req else None,
+            # Recruiters don't handle the secure portal or the candidate folder.
+            "portal_url": documents.portal_url(req) if req and u.role != "recruiter" else None,
             # Typed answers (date of birth, address, …) follow the same rule as opening the files.
             "items": [
                 {**row(i, exclude={"storage_key"} if can_open_documents(u, c) else {"storage_key", "field_values"}), **documents.spec_for(i).to_dict()}
                 for i in (req.items if req else [])
             ],
-            "folder": row(folder) if folder else None,
+            "folder": row(folder) if folder and u.role != "recruiter" else None,
         },
         "consent": [row(x, exclude={"token"}) for x in consent],
         "offer_letters": [
@@ -644,8 +645,11 @@ def snooze(cid: int, days: int = 1, db: Session = Depends(get_db), u: User = Dep
 # ---------------------------------------------------------------------------
 # Documents (staff side)
 # ---------------------------------------------------------------------------
+DOCUMENT_REVIEWERS = ("onboarding", "ta_lead")  # plus admin; they view, download and verify documents
+
+
 def can_open_documents(u: User, c: Candidate) -> bool:
-    return u.role in ("onboarding", "ta_lead", "admin") or (u.role == "recruiter" and c.owner_id == u.id)
+    return u.role in DOCUMENT_REVIEWERS or u.role == "admin"
 
 
 @router.post("/{cid}/documents/request")
@@ -674,18 +678,32 @@ def checklist_preview(cid: int, db: Session = Depends(get_db), u: User = Depends
         return {"items": [], "error": str(e)}
 
 
-@router.get("/{cid}/documents/{item_id}/download")
-def download(cid: int, item_id: int, request: Request, db: Session = Depends(get_db), u: User = Depends(require_roles("recruiter", "ta_lead", "onboarding"))):
+@router.post("/{cid}/documents/email-missing")
+def email_missing_documents(cid: int, db: Session = Depends(get_db), u: User = Depends(require_roles(*DOCUMENT_REVIEWERS))):
+    """Email the candidate the list of missing documents with the secure upload link."""
     c = get_candidate_for(db, u, cid)
+    req = documents.active_request(db, c)
+    if req is None:
+        raise HTTPException(422, "Documents haven't been requested yet")
+    try:
+        labels = documents.email_missing(db, c, req, u.id)
+    except documents.DocumentRuleError as e:
+        raise HTTPException(422, str(e))
+    db.commit()
+    return {"sent_to": c.email, "items": labels, "expires_at": row(req)["expires_at"]}
+
+
+@router.get("/{cid}/documents/{item_id}/download")
+def download(cid: int, item_id: int, request: Request, view: bool = False, db: Session = Depends(get_db), u: User = Depends(require_roles(*DOCUMENT_REVIEWERS))):
+    get_candidate_for(db, u, cid)
     item = db.get(DocumentItem, item_id)
     if item is None or item.candidate_id != cid or not item.storage_key:
         raise HTTPException(404)
-    if not can_open_documents(u, c):
-        raise HTTPException(403, "Only the owning recruiter, Onboarding or TA leads can open documents")
-    audit(db, "document.downloaded", "document", item_id, u.id, {"candidate_id": cid}, client_ip(request))
+    audit(db, "document.viewed" if view else "document.downloaded", "document", item_id, u.id, {"candidate_id": cid}, client_ip(request))
     db.commit()
     data = get_storage().get(item.storage_key)
-    return Response(data, media_type=item.content_type or "application/octet-stream", headers={"Content-Disposition": f'inline; filename="{item.filename}"'})
+    disposition = "inline" if view else "attachment"
+    return Response(data, media_type=item.content_type or "application/octet-stream", headers={"Content-Disposition": f'{disposition}; filename="{item.filename}"'})
 
 
 class VerifyIn(BaseModel):

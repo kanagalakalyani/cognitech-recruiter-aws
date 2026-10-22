@@ -218,6 +218,33 @@ def send_request_email(db: Session, c: Candidate, req: DocumentRequest, template
     return rec.status == "sent"
 
 
+def missing_items(req: DocumentRequest) -> list[DocumentItem]:
+    return [i for i in req.items if i.required and i.status in ("missing", "rejected")]
+
+
+def email_missing(db: Session, c: Candidate, req: DocumentRequest, user_id: int) -> list[str]:
+    """Onboarding asks the candidate for whatever is still missing (or was rejected), with the upload link.
+
+    The link is renewed if it has expired or expires within two days.
+    """
+    missing = missing_items(req)
+    if not missing:
+        raise DocumentRuleError("Nothing is missing — every required item has been received")
+    if not c.email:
+        raise DocumentRuleError("This candidate has no email address")
+    if c.email_opt_out:
+        raise DocumentRuleError("This candidate has unsubscribed from emails")
+    if aware(req.expires_at) < now() + timedelta(days=2):
+        req.expires_at = now() + timedelta(days=int(get_setting(db, "documents.portal_ttl_days")))
+    if not send_request_email(db, c, req, "doc_reminder"):
+        raise DocumentRuleError("The email could not be sent. Please try again.")
+    req.last_reminder_at = now()  # the automatic reminders count from here
+    labels = [i.label for i in missing]
+    audit(db, "documents.missing_emailed", "candidate", c.id, user_id, {"items": labels})
+    db.flush()
+    return labels
+
+
 # ---------------------------------------------------------------------------
 # Submission + validation
 # ---------------------------------------------------------------------------

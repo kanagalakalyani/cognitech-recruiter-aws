@@ -10,6 +10,7 @@ import {
   Circle,
   Download,
   ExternalLink,
+  Eye,
   FileText,
   Flame,
   Headphones,
@@ -1560,28 +1561,78 @@ function Documents({ data, reload }: any) {
   const c = data.candidate;
   const d = data.documents;
   const { data: preview } = useApi<any>(!d.request ? `/api/candidates/${c.id}/documents/checklist-preview` : null, [c.id]);
-  const canVerify = user && ["onboarding", "ta_lead", "admin"].includes(user.role);
-  const canDownload = user && (["onboarding", "ta_lead", "admin"].includes(user.role) || (user.role === "recruiter" && c.owner_id === user.id));
+  // Onboarding, TA leads and admins view, download and verify documents; recruiters only see the checklist.
+  const canVerify = !!user && ["onboarding", "ta_lead", "admin"].includes(user.role);
+  const canOpen = canVerify;
+  const [viewing, setViewing] = useState<{ item: any; url: string; type: string } | null>(null);
+  const [rejecting, setRejecting] = useState<any>(null);
+  const [rejectNote, setRejectNote] = useState("");
+  const [missingOpen, setMissingOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => setRejectNote(""), [rejecting]);
 
-  async function download(item: any) {
+  async function fetchFile(item: any, asView: boolean): Promise<Blob> {
+    const res = await fetch(`/api/candidates/${c.id}/documents/${item.id}/download${asView ? "?view=true" : ""}`, { headers: { Authorization: `Bearer ${getToken()}` } });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+    return res.blob();
+  }
+  async function view(item: any) {
     try {
-      const res = await fetch(`/api/candidates/${c.id}/documents/${item.id}/download`, { headers: { Authorization: `Bearer ${getToken()}` } });
-      if (!res.ok) throw new Error((await res.json()).detail || res.statusText);
-      const blob = await res.blob();
-      window.open(URL.createObjectURL(blob), "_blank");
+      const blob = await fetchFile(item, true);
+      setViewing({ item, url: URL.createObjectURL(blob), type: blob.type || item.content_type || "" });
     } catch (e) {
       toast("error", errMsg(e));
     }
   }
-  async function verify(item: any, approve: boolean) {
-    const note = approve ? "" : prompt("Reason for rejection (shown to the candidate)") || "";
-    if (!approve && !note) return;
+  function closeViewer() {
+    if (viewing) URL.revokeObjectURL(viewing.url);
+    setViewing(null);
+  }
+  async function download(item: any) {
     try {
-      await post(`/api/candidates/${c.id}/documents/${item.id}/verify`, { approve, note });
-      toast("success", approve ? "Verified" : "Rejected — candidate will see the note in the portal");
+      const url = URL.createObjectURL(await fetchFile(item, false));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = item.filename || "document";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      toast("error", errMsg(e));
+    }
+  }
+  async function verify(item: any) {
+    try {
+      await post(`/api/candidates/${c.id}/documents/${item.id}/verify`, { approve: true, note: "" });
+      toast("success", "Verified");
       reload();
     } catch (e) {
       toast("error", errMsg(e));
+    }
+  }
+  async function reject() {
+    setBusy(true);
+    try {
+      await post(`/api/candidates/${c.id}/documents/${rejecting.id}/verify`, { approve: false, note: rejectNote.trim() });
+      toast("success", "Rejected — the candidate will see the note in the portal");
+      setRejecting(null);
+      reload();
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function emailMissing() {
+    setBusy(true);
+    try {
+      const r = await post<{ sent_to: string; items: string[] }>(`/api/candidates/${c.id}/documents/email-missing`);
+      toast("success", `Emailed ${r.sent_to} about ${r.items.length} missing item${r.items.length === 1 ? "" : "s"}`);
+      setMissingOpen(false);
+      reload();
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -1623,13 +1674,24 @@ function Documents({ data, reload }: any) {
     );
 
   const req = d.request;
+  const isRecruiter = user?.role === "recruiter";
+  const missing = d.items.filter((i: any) => i.required && ["missing", "rejected"].includes(i.status));
   return (
-    <div className="grid gap-4 lg:grid-cols-3">
+    <div className={cx("grid gap-4", !isRecruiter && "lg:grid-cols-3")}>
       <Card
-        className="lg:col-span-2"
+        className={isRecruiter ? undefined : "lg:col-span-2"}
         title="Document checklist"
         subtitle={`Requested ${fmtDate(req.created_at)} · ${req.reminders_sent} reminder(s) sent${req.escalated ? " · escalated" : ""}`}
-        actions={<Badge tone={req.status === "verified" ? "green" : req.status === "complete" ? "blue" : "amber"}>{humanize(req.status)}</Badge>}
+        actions={
+          <div className="flex items-center gap-2">
+            {canVerify && missing.length > 0 && (
+              <Button size="sm" icon={<Mail className="h-3.5 w-3.5" />} onClick={() => setMissingOpen(true)}>
+                Email missing documents ({missing.length})
+              </Button>
+            )}
+            <Badge tone={req.status === "verified" ? "green" : req.status === "complete" ? "blue" : "amber"}>{humanize(req.status)}</Badge>
+          </div>
+        }
       >
         <div className="divide-y divide-slate-100 dark:divide-white/5">
           {d.items.map((i: any) => (
@@ -1649,19 +1711,24 @@ function Documents({ data, reload }: any) {
                 {i.review_note && <div className="text-[11px] text-red-700 dark:text-red-300">Review note: {i.review_note}</div>}
                 {i.field_values && <FieldValues fields={i.fields || []} values={i.field_values} />}
               </div>
-              {i.filename && canDownload && (
-                <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" />} onClick={() => download(i)}>
-                  Open
-                </Button>
+              {i.filename && canOpen && (
+                <>
+                  <Button size="sm" variant="ghost" icon={<Eye className="h-3.5 w-3.5" />} onClick={() => view(i)}>
+                    View
+                  </Button>
+                  <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" />} onClick={() => download(i)}>
+                    Download
+                  </Button>
+                </>
               )}
               {canVerify && ["uploaded", "rejected", "verified"].includes(i.status) && i.uploaded_at && (
                 <>
                   {i.status !== "verified" && (
-                    <Button size="sm" variant="success" onClick={() => verify(i, true)}>
+                    <Button size="sm" variant="success" onClick={() => verify(i)}>
                       Verify
                     </Button>
                   )}
-                  <Button size="sm" variant="ghost" onClick={() => verify(i, false)}>
+                  <Button size="sm" variant="ghost" onClick={() => setRejecting(i)}>
                     Reject
                   </Button>
                 </>
@@ -1670,26 +1737,125 @@ function Documents({ data, reload }: any) {
           ))}
         </div>
       </Card>
-      <div className="space-y-4">
-        <Card title="Secure portal">
-          <div className="text-xs text-slate-500 mb-1">Personal link sent to the candidate (expires {fmtDate(req.expires_at)}):</div>
-          <a href={d.portal_url} target="_blank" rel="noreferrer" className="text-xs break-all text-brand-700 dark:text-brand-200 hover:underline">
-            {d.portal_url}
-          </a>
-          <div className="mt-3 text-xs text-slate-500">Uploads are checked automatically (type, size, expiry). Content is verified by Onboarding / HR.</div>
-        </Card>
-        {d.folder && (
-          <Card title="Candidate folder">
-            <div className="text-xs font-mono break-all">{d.folder.path}/</div>
-            <ul className="mt-2 text-xs font-mono text-slate-600 dark:text-slate-300 space-y-0.5">
-              {d.folder.subfolders.map((s: string) => (
-                <li key={s}>└ {s}</li>
-              ))}
-            </ul>
-            <div className="mt-2 text-[11px] text-slate-500">Access: {d.folder.acl.join(", ")}</div>
-          </Card>
-        )}
-      </div>
+      {!isRecruiter && (
+        <div className="space-y-4">
+          {d.portal_url && (
+            <Card title="Secure portal">
+              <div className="text-xs text-slate-500 mb-1">Personal link sent to the candidate (expires {fmtDate(req.expires_at)}):</div>
+              <a href={d.portal_url} target="_blank" rel="noreferrer" className="text-xs break-all text-brand-700 dark:text-brand-200 hover:underline">
+                {d.portal_url}
+              </a>
+              <div className="mt-3 text-xs text-slate-500">Uploads are checked automatically (type, size, expiry). Content is verified by Onboarding / HR.</div>
+            </Card>
+          )}
+          {d.folder && (
+            <Card title="Candidate folder">
+              <div className="text-xs font-mono break-all">{d.folder.path}/</div>
+              <ul className="mt-2 text-xs font-mono text-slate-600 dark:text-slate-300 space-y-0.5">
+                {d.folder.subfolders.map((s: string) => (
+                  <li key={s}>└ {s}</li>
+                ))}
+              </ul>
+              <div className="mt-2 text-[11px] text-slate-500">Access: {d.folder.acl.join(", ")}</div>
+            </Card>
+          )}
+        </div>
+      )}
+
+      {viewing && (
+        <Modal
+          open
+          wide
+          onClose={closeViewer}
+          title={`${viewing.item.label} · ${viewing.item.filename}`}
+          footer={
+            <>
+              <Button variant="ghost" onClick={closeViewer}>
+                Close
+              </Button>
+              <Button icon={<Download className="h-4 w-4" />} onClick={() => download(viewing.item)}>
+                Download
+              </Button>
+              {canVerify && viewing.item.status !== "verified" && (
+                <Button
+                  variant="success"
+                  onClick={() => {
+                    verify(viewing.item);
+                    closeViewer();
+                  }}
+                >
+                  Verify
+                </Button>
+              )}
+            </>
+          }
+        >
+          {viewing.type === "application/pdf" ? (
+            <iframe title={viewing.item.label} src={viewing.url} className="h-[70vh] w-full rounded-lg border border-slate-200 dark:border-white/10" />
+          ) : viewing.type.startsWith("image/") ? (
+            <img src={viewing.url} alt={viewing.item.label} className="mx-auto max-h-[70vh] rounded-lg" />
+          ) : (
+            <div className="text-sm text-slate-500">This file type can't be previewed here. Use Download to open it.</div>
+          )}
+        </Modal>
+      )}
+
+      <Modal
+        open={!!rejecting}
+        onClose={() => setRejecting(null)}
+        title={`Reject · ${rejecting?.label || ""}`}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setRejecting(null)}>
+              Cancel
+            </Button>
+            <Button variant="primary" loading={busy} disabled={!rejectNote.trim()} onClick={reject}>
+              Reject
+            </Button>
+          </>
+        }
+      >
+        <Field label="Reason" hint="Shown to the candidate in the portal">
+          <textarea className="input" rows={3} value={rejectNote} onChange={(e) => setRejectNote(e.target.value)} placeholder="e.g. The back of the card is missing" />
+        </Field>
+      </Modal>
+
+      <Modal
+        open={missingOpen}
+        onClose={() => setMissingOpen(false)}
+        title="Email missing documents"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setMissingOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="primary" loading={busy} icon={<Send className="h-4 w-4" />} disabled={!c.email} onClick={emailMissing}>
+              Send email
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-sm">
+          <p>
+            {c.email ? (
+              <>
+                {c.full_name} will get an email at <span className="font-medium">{c.email}</span> listing these items, with their secure link to upload them:
+              </>
+            ) : (
+              "This candidate has no email address."
+            )}
+          </p>
+          <ul className="list-disc pl-5 space-y-0.5">
+            {missing.map((i: any) => (
+              <li key={i.id}>
+                {i.label}
+                {i.status === "rejected" && <span className="text-xs text-red-700 dark:text-red-300"> · needs another upload</span>}
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-slate-500">If the link has expired (or expires within 2 days), a fresh expiry is set before sending.</p>
+        </div>
+      </Modal>
     </div>
   );
 }
