@@ -591,6 +591,7 @@ const GUARDRAIL_GROUPS: { title: string; subtitle: string; fields: GField[] }[] 
     fields: [
       { key: "outreach.max_per_candidate_7d", label: "Max messages per candidate (7 days)", hint: "Across all channels and sequences", unit: "messages", min: 1 },
       { key: "outreach.min_hours_between", label: "Minimum gap between messages", hint: "To the same candidate", unit: "hours", min: 0 },
+      { key: "outreach.identical_block_days", label: "Block identical messages for", hint: "Refuse to resend the exact same message to a candidate within this many days (0 = off)", unit: "days", min: 0 },
       { key: "outreach.sequence_offsets_days", label: "Sequence step offsets", hint: "Days after the first message, comma-separated (e.g. 0, 3, 7)", unit: "days", kind: "list" },
     ],
   },

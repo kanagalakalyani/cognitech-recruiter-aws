@@ -4,9 +4,19 @@ import { Copy, Flame, Merge, Plus, Upload, Users } from "lucide-react";
 import { Badge, Button, Card, Empty, ErrorBox, Field, Loading, Modal, PageHeader, ScoreBadge, StageBadge, Tabs, useToast } from "../components/ui";
 import { api, errMsg, post } from "../lib/api";
 import { OUTCOMES, relTime, STAGE_LABELS, STAGE_ORDER } from "../lib/format";
+import { useAuth } from "../lib/auth";
 import { useApi } from "../lib/hooks";
+import Roster from "./Roster";
+
+// Payroll, Onboarding, Immigration and Marketing see the employee roster instead of the recruiter list.
+const ROSTER_ROLES = ["payroll", "onboarding", "immigration", "marketing"];
 
 export default function Candidates() {
+  const { user } = useAuth();
+  return user && ROSTER_ROLES.includes(user.role) ? <Roster /> : <RecruiterCandidates />;
+}
+
+function RecruiterCandidates() {
   const [params, setParams] = useSearchParams();
   const tab = params.get("tab") || "all";
   const [q, setQ] = useState("");

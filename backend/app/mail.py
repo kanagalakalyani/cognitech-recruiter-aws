@@ -11,7 +11,8 @@ import logging
 import re
 import smtplib
 from email.message import EmailMessage
-from urllib.parse import quote
+from email.utils import formatdate, make_msgid, parseaddr
+from urllib.parse import quote, urlparse
 
 import httpx
 from sqlalchemy.orm import Session
@@ -37,6 +38,13 @@ def text_to_html(text: str) -> str:
 def unsubscribe_url(kind: str, ident: int) -> str:
     token = sign({"k": kind, "id": ident})
     return f"{get_settings().api_url}/api/public/unsubscribe/{token}"
+
+
+def _tracking_possible() -> bool:
+    """Open/click tracking only works when recipients can reach the API. Pointing links at localhost
+    breaks them for the recipient and makes spam filters suspicious, so it's skipped in local setups."""
+    host = (urlparse(get_settings().api_url).hostname or "").lower()
+    return not (host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith((".localhost", ".local", ".test")))
 
 
 def _instrument(html: str, email_id: str) -> str:
@@ -105,7 +113,7 @@ def send_email(
     body_html = html or text_to_html(text)
     if unsubscribe and html:
         body_html += f'<p style="font-size:12px;color:#6b7280">Don\'t want these emails? <a href="{unsubscribe}">Unsubscribe or change preferences</a>.</p>'
-    rec.html = _instrument(body_html, rec.id) if track else body_html
+    rec.html = _instrument(body_html, rec.id) if track and _tracking_possible() else body_html
 
     try:
         rec.provider_message_id = _transport(to, subject, rec.text, rec.html, attachments or [], unsubscribe)
@@ -128,6 +136,9 @@ def _transport(to: str, subject: str, text: str, html: str, attachments: list[di
     if backend == "smtp":
         msg = EmailMessage()
         msg["From"], msg["To"], msg["Subject"] = s.mail_from, to, subject
+        # Date and Message-ID: mail without them is far more likely to be filed as spam.
+        msg["Date"] = formatdate(localtime=True)
+        msg["Message-ID"] = make_msgid(domain=parseaddr(s.mail_from)[1].rpartition("@")[2] or None)
         if unsubscribe:
             msg["List-Unsubscribe"] = f"<{unsubscribe}>"
         msg.set_content(text)

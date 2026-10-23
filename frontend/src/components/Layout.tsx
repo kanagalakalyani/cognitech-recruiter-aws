@@ -30,7 +30,7 @@ const staff = (r: string) => ["recruiter", "ta_lead", "coordinator", "admin"].in
 const manager = (r: string) => ["ta_lead", "admin"].includes(r);
 const NAV: NavItem[] = [
   { to: "/", label: "Recruiter Home", icon: <Home className="h-4 w-4" />, show: staff },
-  { to: "/candidates", label: "Candidates", icon: <Users className="h-4 w-4" />, show: staff },
+  { to: "/candidates", label: "Candidates", icon: <Users className="h-4 w-4" />, show: () => true },
   { to: "/pipeline", label: "Pipeline", icon: <KanbanSquare className="h-4 w-4" />, show: staff },
   { to: "/requirements", label: "Requirements", icon: <Briefcase className="h-4 w-4" />, show: staff },
   { to: "/delegation", label: "Delegation Center", icon: <TicketCheck className="h-4 w-4" />, show: () => true },

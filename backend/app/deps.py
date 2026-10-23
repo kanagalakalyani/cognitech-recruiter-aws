@@ -12,6 +12,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from .config import get_settings
+from .constants import ROSTER_ROLES, ROSTER_STAGES
 from .db import get_db
 from .models import Candidate, OfferLetter, Ticket, User
 from .util import unsign
@@ -73,6 +74,9 @@ def can_view_candidate(db: Session, user: User, c: Candidate) -> bool:
         return True
     # The Payroll approver of an offer letter needs the candidate to review it in the app.
     if db.query(OfferLetter).filter_by(candidate_id=c.id, approver_id=user.id).first():
+        return True
+    # Anyone on the employee roster can be opened from it.
+    if user.role in ROSTER_ROLES and (c.stage in ROSTER_STAGES or c.employment_start_date is not None):
         return True
     return False
 

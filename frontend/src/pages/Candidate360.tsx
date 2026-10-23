@@ -1,20 +1,23 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
   ArrowRightLeft,
   BellPlus,
+  Briefcase,
   Check,
   CheckCircle2,
   Circle,
   Download,
   ExternalLink,
+  Eye,
   FileText,
   Flame,
   Headphones,
   Linkedin,
   Lock,
   Mail,
+  PauseCircle,
   MessageSquare,
   Moon,
   Phone,
@@ -23,20 +26,32 @@ import {
   Upload,
   Sparkles,
   TicketCheck,
+  UserRound,
   XCircle,
 } from "lucide-react";
 import { DraftCard } from "../components/DraftCard";
 import { Avatar, Badge, Button, Card, cx, Empty, ErrorBox, Field, Loading, Modal, ScoreBadge, StageBadge, Tabs, useToast } from "../components/ui";
-import { api, errMsg, getToken, patch, post } from "../lib/api";
+import { api, errMsg, getToken, patch, post, put } from "../lib/api";
 import { isStaff, useAuth } from "../lib/auth";
-import { fmtDate, fmtDateTime, humanize, OUTCOMES, relTime, STAGE_LABELS, STAGE_ORDER, TEAM_LABELS } from "../lib/format";
+import { fmtDate, fmtDateTime, humanize, OUTCOMES, relTime, STAGE_LABELS, STAGE_ORDER, TEAM_LABELS, WORK_AUTHORIZATIONS } from "../lib/format";
 import { useApi } from "../lib/hooks";
 import { formatPhone } from "./Home";
 
-const WORK_AUTH = ["US Citizen", "Green Card", "GC EAD", "H-1B", "H-4 EAD", "L-2 EAD", "OPT EAD", "STEM OPT EAD", "TN", "Other"];
+// A record may still hold an older value (e.g. Green Card); keep it selectable so editing other fields doesn't clear it.
+const workAuthOptions = (current?: string) => (current && !WORK_AUTHORIZATIONS.includes(current) ? [current, ...WORK_AUTHORIZATIONS] : WORK_AUTHORIZATIONS);
+// Onboarding, Payroll and admins see the profile view of the candidate record; everyone else the original 18 fields.
+// Admins also get the original record below it, so they see all the data.
+const PROFILE_VIEW_ROLES = ["onboarding", "payroll", "admin"];
 const TYPES = ["W-2", "C2C", "Either"];
 const ARRANGEMENTS = ["Remote", "Hybrid", "Onsite", "Flexible"];
 const SOURCES = ["LinkedIn", "Job Posting", "Cold Call", "Cold Email", "Recruitment Post", "Referral", "Database", "Other"];
+
+// Offer letter decisions shown next to the candidate's name: approved green, on hold orange, rejected red.
+const OFFER_DECISION_BADGE: Record<string, { label: string; tone: string }> = {
+  approved: { label: "Approved", tone: "green" },
+  on_hold: { label: "Hold", tone: "orange" },
+  rejected: { label: "Rejected", tone: "red" },
+};
 
 export default function Candidate360() {
   const { id } = useParams();
@@ -85,6 +100,9 @@ export default function Candidate360() {
   if (error) return <ErrorBox error={error} />;
   if (!data || !meta) return <Loading />;
   const c = data.candidate;
+  // Payroll's decision on the current offer letter (newest that hasn't been replaced) shows in place of the stage.
+  const currentOffer = (data.offer_letters || []).find((o: any) => o.status !== "superseded");
+  const offerDecision = currentOffer && OFFER_DECISION_BADGE[currentOffer.status];
 
   async function act(fn: () => Promise<any>, ok: string) {
     try {
@@ -114,7 +132,13 @@ export default function Candidate360() {
           <div className="flex-1 min-w-[16rem]">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-xl font-semibold">{c.full_name}</h1>
-              <StageBadge stage={c.stage} />
+              {offerDecision ? (
+                <span title={`Pipeline stage: ${STAGE_LABELS[c.stage] || c.stage}`}>
+                  <Badge tone={offerDecision.tone}>{offerDecision.label}</Badge>
+                </span>
+              ) : (
+                <StageBadge stage={c.stage} />
+              )}
               {c.hot_reply && (
                 <Badge tone="red">
                   <Flame className="h-3 w-3" /> Hot reply
@@ -199,7 +223,15 @@ export default function Candidate360() {
         />
       </div>
       <div className="mt-4">
-        {tab === "overview" && <Overview data={data} meta={meta} users={users || []} staff={staff} reload={reload} />}
+        {tab === "overview" &&
+          (user && PROFILE_VIEW_ROLES.includes(user.role) ? (
+            <div className="space-y-4">
+              <ProfileOverview data={data} reload={reload} />
+              {user.role === "admin" && <Overview data={data} meta={meta} users={users || []} staff={staff} reload={reload} belowProfile />}
+            </div>
+          ) : (
+            <Overview data={data} meta={meta} users={users || []} staff={staff} reload={reload} />
+          ))}
         {tab === "call" && <CallGuide meta={meta} onLog={() => setModal("call")} staff={staff} />}
         {tab === "qualification" && <Qualification data={data} meta={meta} staff={staff} reload={reload} />}
         {tab === "process" && <ProcessConsent data={data} meta={meta} staff={staff} reload={reload} />}
@@ -294,7 +326,339 @@ function Gate({ ok, label }: { ok: boolean; label: string }) {
 }
 
 // ---------------------------------------------------------------------------
-function Overview({ data, meta, users, staff, reload }: any) {
+const ADDRESS_FIELDS: [string, string, string][] = [
+  ["street", "Street", "sm:col-span-4"],
+  ["apt", "Apt #", "sm:col-span-2"],
+  ["city", "City", "sm:col-span-2"],
+  ["state", "State", "sm:col-span-2"],
+  ["zip", "ZIP code", "sm:col-span-2"],
+];
+const EMPLOYMENT_STATUS: Record<string, { label: string; tone: string }> = {
+  active: { label: "Active", tone: "green" },
+  terminated: { label: "Terminated", tone: "red" },
+  not_started: { label: "Not started", tone: "gray" },
+};
+// Date-only values are read at midday so the local timezone can't shift them to the previous day.
+const showDate = (d?: string | null) => (d ? fmtDate(`${d}T12:00:00`, { month: "short", day: "numeric", year: "numeric" }) : null);
+const addressText = (a: Record<string, string> = {}) =>
+  [[a.street, a.apt && `Apt ${a.apt}`].filter(Boolean).join(", "), [a.city, [a.state, a.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ")].filter(Boolean).join(", ");
+
+function Info({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
+  return (
+    <div className={className}>
+      <dt className="text-xs text-slate-500">{label}</dt>
+      <dd className="text-sm mt-0.5 break-words">{children}</dd>
+    </div>
+  );
+}
+const dash = <span className="text-slate-400">—</span>;
+const tileTitle = (icon: ReactNode, label: string) => (
+  <span className="inline-flex items-center gap-2">
+    <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand-50 text-brand-700 dark:bg-brand-500/15 dark:text-brand-200">{icon}</span>
+    {label}
+  </span>
+);
+const restricted = (
+  <span className="inline-flex items-center gap-1 text-slate-400">
+    <Lock className="h-3 w-3" /> Restricted
+  </span>
+);
+
+/** Onboarding / Payroll candidate record: basic profile, employment details and extras. Only Onboarding and admins edit it. */
+function ProfileOverview({ data, reload }: any) {
+  const c = data.candidate;
+  const p = data.profile;
+  const { user } = useAuth();
+  const toast = useToast();
+  const canEdit = user?.role === "onboarding" || user?.role === "admin";
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState<any>({});
+  const [busy, setBusy] = useState(false);
+
+  function startEdit() {
+    setForm({
+      full_name: c.full_name || "",
+      phone: c.phone || "",
+      email: c.email || "",
+      address: { street: "", apt: "", city: "", state: "", zip: "", ...(p.address || {}) },
+      work_authorization: c.work_authorization || "",
+      ssn: p.ssn || "",
+      university: c.university || "",
+      passport_expiry_date: p.passport_expiry_date || "",
+      date_of_birth: p.date_of_birth || "",
+      employment_start_date: c.employment_start_date || "",
+      employment_end_date: c.employment_end_date || "",
+      dso_contact: { name: "", email: "", phone: "", ...(p.dso_contact || {}) },
+      job_role: p.job_role || "",
+      current_project_status: c.current_project_status || "",
+      linkedin_url: c.linkedin_url || "",
+      source: c.source || "",
+      skills: (c.skills || []).join(", "),
+    });
+    setEditing(true);
+  }
+
+  async function save() {
+    setBusy(true);
+    try {
+      const dates = ["passport_expiry_date", "date_of_birth", "employment_start_date", "employment_end_date"];
+      const body = Object.fromEntries(Object.entries(form).map(([k, v]) => [k, dates.includes(k) && !v ? null : v]));
+      await patch(`/api/candidates/${c.id}/profile`, body);
+      toast("success", "Candidate record saved");
+      setEditing(false);
+      reload();
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const set = (k: string) => (e: { target: { value: string } }) => setForm({ ...form, [k]: e.target.value });
+  const setIn = (group: string, k: string) => (e: { target: { value: string } }) => setForm({ ...form, [group]: { ...form[group], [k]: e.target.value } });
+  const text = (k: string, type = "text", placeholder?: string) => <input className="input" type={type} value={form[k] ?? ""} onChange={set(k)} placeholder={placeholder} />;
+  const status = EMPLOYMENT_STATUS[p.employment_status] || EMPLOYMENT_STATUS.not_started;
+  const statusBadge = <Badge tone={status.tone}>{status.label}</Badge>;
+  const sensitive = (v: ReactNode) => (p.pii_visible ? v || dash : restricted);
+  const dso = p.dso_contact || {};
+
+  return (
+    <div className="space-y-3">
+      {canEdit && (
+        <div className="flex justify-end gap-2">
+          {editing ? (
+            <>
+              <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
+                Cancel
+              </Button>
+              <Button size="sm" variant="primary" loading={busy} onClick={save}>
+                Save
+              </Button>
+            </>
+          ) : (
+            <Button size="sm" onClick={startEdit}>
+              Edit
+            </Button>
+          )}
+        </div>
+      )}
+      <Card title={tileTitle(<UserRound className="h-4 w-4" />, "Basic profile details")}>
+        {editing ? (
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <Field label="Name">{text("full_name")}</Field>
+            <Field label="Contact / phone no">{text("phone", "tel")}</Field>
+            <Field label="Email">{text("email", "email")}</Field>
+            <div className="sm:col-span-2">
+              <Field label="Address">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-6">
+                  {ADDRESS_FIELDS.map(([k, label, span]) => (
+                    <input key={k} className={cx("input", span)} placeholder={label} aria-label={label} value={form.address[k]} onChange={setIn("address", k)} />
+                  ))}
+                </div>
+              </Field>
+            </div>
+            <Field label="Status" hint="Follows the employment start and end dates">
+              {statusBadge}
+            </Field>
+            <Field label="Work authorization">
+              <Select value={form.work_authorization} onChange={(v) => setForm({ ...form, work_authorization: v })} options={workAuthOptions(c.work_authorization)} />
+            </Field>
+            <Field label="SSN number">{text("ssn", "text", "123-45-6789")}</Field>
+            <Field label="University">{text("university")}</Field>
+            <Field label="Passport expiry date">{text("passport_expiry_date", "date")}</Field>
+            <Field label="Date of birth">{text("date_of_birth", "date")}</Field>
+          </div>
+        ) : (
+          <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-3">
+            <Info label="Name">{c.full_name}</Info>
+            <Info label="Contact / phone no">{c.phone ? formatPhone(c.phone) : dash}</Info>
+            <Info label="Email">{c.email || dash}</Info>
+            <Info label="Address" className="sm:col-span-2">
+              {sensitive(addressText(p.address))}
+            </Info>
+            <Info label="Status">{statusBadge}</Info>
+            <Info label="Work authorization">{c.work_authorization || dash}</Info>
+            <Info label="SSN number">{p.ssn ? <span className="tabular">{p.ssn}</span> : dash}</Info>
+            <Info label="University">{c.university || dash}</Info>
+            <Info label="Passport expiry date">{sensitive(showDate(p.passport_expiry_date))}</Info>
+            <Info label="Date of birth">{sensitive(showDate(p.date_of_birth))}</Info>
+          </dl>
+        )}
+      </Card>
+
+      <div className="grid gap-4 lg:grid-cols-2 items-start">
+        <Card title={tileTitle(<Briefcase className="h-4 w-4" />, "Employment details")} subtitle="The start date is set when the offer letter is emailed to the candidate.">
+          {editing ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Start date" hint="Defaults to the offer letter send date">
+                  {text("employment_start_date", "date")}
+                </Field>
+                <Field label="End date" hint="Only if they were terminated">
+                  {text("employment_end_date", "date")}
+                </Field>
+              </div>
+              <Field label="DSO information">
+                <div className="space-y-2">
+                  <input className="input" placeholder="Name" aria-label="DSO name" value={form.dso_contact.name} onChange={setIn("dso_contact", "name")} />
+                  <input className="input" type="email" placeholder="Email" aria-label="DSO email" value={form.dso_contact.email} onChange={setIn("dso_contact", "email")} />
+                  <input className="input" type="tel" placeholder="Phone" aria-label="DSO phone" value={form.dso_contact.phone} onChange={setIn("dso_contact", "phone")} />
+                </div>
+              </Field>
+              <Field label="Job role">{text("job_role")}</Field>
+            </div>
+          ) : (
+            <dl className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <Info label="Start date">{showDate(c.employment_start_date) || dash}</Info>
+                <Info label="End date">{showDate(c.employment_end_date) || dash}</Info>
+              </div>
+              <Info label="DSO information">
+                {dso.name || dso.email || dso.phone ? (
+                  <>
+                    {dso.name && <div>{dso.name}</div>}
+                    {dso.email && <div className="text-slate-600 dark:text-slate-300">{dso.email}</div>}
+                    {dso.phone && <div className="text-slate-600 dark:text-slate-300 tabular">{dso.phone}</div>}
+                  </>
+                ) : (
+                  dash
+                )}
+              </Info>
+              <Info label="Job role">{p.job_role || dash}</Info>
+            </dl>
+          )}
+        </Card>
+
+        <Card title={tileTitle(<Sparkles className="h-4 w-4" />, "Extras")}>
+          {editing ? (
+            <div className="space-y-3">
+              <Field label="Project status">{text("current_project_status")}</Field>
+              <Field label="LinkedIn URL">{text("linkedin_url")}</Field>
+              <Field label="Sourced by">
+                <Select value={form.source} onChange={(v) => setForm({ ...form, source: v })} options={SOURCES.includes(c.source) || !c.source ? SOURCES : [c.source, ...SOURCES]} />
+              </Field>
+              <Field label="Primary skills" hint="Separate with commas">
+                {text("skills")}
+              </Field>
+            </div>
+          ) : (
+            <dl className="space-y-3">
+              <Info label="Project status">{c.current_project_status || dash}</Info>
+              <Info label="LinkedIn URL">
+                {c.linkedin_url ? (
+                  <a href={c.linkedin_url.startsWith("http") ? c.linkedin_url : `https://${c.linkedin_url}`} target="_blank" rel="noreferrer" className="text-brand-700 dark:text-brand-200 hover:underline">
+                    {c.linkedin_url}
+                  </a>
+                ) : (
+                  dash
+                )}
+              </Info>
+              <Info label="Sourced by">{c.source || dash}</Info>
+              <Info label="Primary skills">
+                {(c.skills || []).length ? (
+                  <div className="flex flex-wrap gap-1">
+                    {c.skills.map((s: string) => (
+                      <Badge key={s}>{s}</Badge>
+                    ))}
+                  </div>
+                ) : (
+                  dash
+                )}
+              </Info>
+            </dl>
+          )}
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+/** Employment start/end dates. Onboarding sets them; the end date is only for people who were terminated. */
+function Employment({ c, reload }: any) {
+  const { user } = useAuth();
+  const toast = useToast();
+  const canEdit = user?.role === "onboarding" || user?.role === "admin";
+  const [editing, setEditing] = useState(false);
+  const [start, setStart] = useState("");
+  const [end, setEnd] = useState("");
+  const [busy, setBusy] = useState(false);
+  const startDate = c.employment_start_date;
+  const endDate = c.employment_end_date;
+  // Only people on the employee roster (Onboarding stage onward, or already started) have employment dates.
+  if (!startDate && !["onboarding", "marketing_pipeline", "placed"].includes(c.stage)) return null;
+  const problem = end && !start ? "Set the start date before an end date." : start && end && end < start ? "End date can't be before the start date." : "";
+
+  async function save() {
+    setBusy(true);
+    try {
+      await patch(`/api/candidates/${c.id}/profile`, { employment_start_date: start || null, employment_end_date: end || null });
+      toast("success", "Employment dates saved");
+      setEditing(false);
+      reload();
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card
+      title="Employment"
+      actions={
+        <div className="flex items-center gap-2">
+          {endDate ? <Badge tone="red">Terminated</Badge> : startDate ? <Badge tone="green">Active</Badge> : <Badge>Not started</Badge>}
+          {canEdit && !editing && (
+            <Button
+              size="sm"
+              onClick={() => {
+                setStart(startDate || "");
+                setEnd(endDate || "");
+                setEditing(true);
+              }}
+            >
+              Edit
+            </Button>
+          )}
+        </div>
+      }
+    >
+      {editing ? (
+        <>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Start date">
+              <input type="date" className="input" value={start} onChange={(e) => setStart(e.target.value)} />
+            </Field>
+            <Field label="End date" hint="Only if they were terminated">
+              <input type="date" className="input" value={end} min={start || undefined} onChange={(e) => setEnd(e.target.value)} />
+            </Field>
+          </div>
+          {problem && <p className="mt-2 text-sm text-red-700 dark:text-red-300">{problem}</p>}
+          <div className="mt-3 flex justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
+              Cancel
+            </Button>
+            <Button size="sm" variant="primary" loading={busy} disabled={!!problem} onClick={save}>
+              Save
+            </Button>
+          </div>
+        </>
+      ) : (
+        <dl className="grid grid-cols-2 gap-x-6 gap-y-1">
+          <dt className="text-xs text-slate-500">Start date</dt>
+          <dt className="text-xs text-slate-500">End date</dt>
+          <dd className="text-sm">{showDate(startDate) || "—"}</dd>
+          <dd className="text-sm">{showDate(endDate) || "—"}</dd>
+        </dl>
+      )}
+    </Card>
+  );
+}
+
+// Fields the profile tiles already show; left out of the original record when it sits below them (admin view).
+const PROFILE_TILE_FIELDS = ["full_name", "email", "phone", "linkedin_url", "source", "skills", "current_project_status", "work_authorization"];
+
+function Overview({ data, meta, users, staff, reload, belowProfile }: any) {
   const c = data.candidate;
   const toast = useToast();
   const [editing, setEditing] = useState(false);
@@ -325,7 +689,7 @@ function Overview({ data, meta, users, staff, reload }: any) {
   const input = (k: string) => {
     const v = form[k] ?? "";
     const set = (val: any) => setForm({ ...form, [k]: val });
-    if (k === "work_authorization") return <Select value={v} onChange={set} options={WORK_AUTH} />;
+    if (k === "work_authorization") return <Select value={v} onChange={set} options={workAuthOptions(v)} />;
     if (k === "preferred_type") return <Select value={v} onChange={set} options={TYPES} />;
     if (k === "work_arrangement") return <Select value={v} onChange={set} options={ARRANGEMENTS} />;
     if (k === "source") return <Select value={v} onChange={set} options={SOURCES} />;
@@ -358,8 +722,8 @@ function Overview({ data, meta, users, staff, reload }: any) {
     <div className="grid gap-4 xl:grid-cols-3">
       <Card
         className="xl:col-span-2"
-        title="Candidate record (18 fields)"
-        subtitle="Kept current automatically from calls, emails, forms and uploads."
+        title={belowProfile ? "Recruiting details" : "Candidate record (18 fields)"}
+        subtitle={belowProfile ? "Pipeline, availability, compensation and ownership." : "Kept current automatically from calls, emails, forms and uploads."}
         actions={
           staff &&
           (editing ? (
@@ -379,7 +743,7 @@ function Overview({ data, meta, users, staff, reload }: any) {
         }
       >
         <dl className="grid sm:grid-cols-2 gap-x-6 gap-y-3">
-          {(meta.database_fields as [string, string][]).map(([k, label]) => (
+          {(meta.database_fields as [string, string][]).filter(([k]) => !belowProfile || !PROFILE_TILE_FIELDS.includes(k)).map(([k, label]) => (
             <div key={k}>
               <dt className="text-xs text-slate-500">{label}</dt>
               <dd className="text-sm mt-0.5">{editing && !["stage", "last_contact_at", "next_follow_up_at"].includes(k) ? input(k) : display(k)}</dd>
@@ -388,6 +752,7 @@ function Overview({ data, meta, users, staff, reload }: any) {
         </dl>
       </Card>
       <div className="space-y-4">
+        {!belowProfile && <Employment c={c} reload={reload} />}
         <Card title="Profile summary" subtitle="Read this before reaching out.">
           <div className="text-sm font-medium">{ps.headline}</div>
           {ps.education && <div className="text-xs text-slate-500 mt-0.5">{ps.education}</div>}
@@ -737,7 +1102,7 @@ function Qualification({ data, meta, staff, reload }: any) {
           {(meta.qualification_fields as [string, string][]).map(([k, label]) => (
             <Field key={k} label={`${label}${required.has(k) ? " *" : ""}`}>
               {k === "work_authorization" ? (
-                <Select value={form[k]} onChange={(v) => setForm({ ...form, [k]: v })} options={WORK_AUTH} />
+                <Select value={form[k]} onChange={(v) => setForm({ ...form, [k]: v })} options={workAuthOptions(form[k])} />
               ) : k === "preferred_type" ? (
                 <Select value={form[k]} onChange={(v) => setForm({ ...form, [k]: v })} options={TYPES} />
               ) : k === "work_arrangement" ? (
@@ -902,9 +1267,36 @@ function ProcessConsent({ data, meta, staff, reload }: any) {
 // ---------------------------------------------------------------------------
 // Onboarding and TA leads (and admins) get the full tab; Payroll only records its decision and never sees the PDF.
 const OFFER_ROLES = ["onboarding", "ta_lead", "payroll", "admin"];
-const OFFER_TONE: Record<string, string> = { uploaded: "blue", pending_approval: "amber", on_hold: "amber", approved: "green", rejected: "red", superseded: "gray", sent: "green" };
+const OFFER_TONE: Record<string, string> = { uploaded: "blue", pending_approval: "blue", on_hold: "orange", approved: "green", rejected: "red", superseded: "gray", sent: "green" };
 const ROLE_LABEL: Record<string, string> = { payroll: "Payroll" };
 const OFFER_LABEL: Record<string, string> = { uploaded: "Ready to submit", pending_approval: "Waiting for approval", on_hold: "On hold", approved: "Approved", rejected: "Rejected", superseded: "Replaced", sent: "Sent to candidate" };
+
+// Payroll's decision at the top of the Offer letter tab: approved green, on hold orange, rejected red.
+const DECISION_STYLE: Record<string, { label: string; cls: string; icon: ReactNode }> = {
+  approved: { label: "Approved", cls: "border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-400/30 dark:bg-emerald-500/10 dark:text-emerald-100", icon: <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-300" /> },
+  on_hold: { label: "On hold", cls: "border-orange-200 bg-orange-50 text-orange-900 dark:border-orange-400/30 dark:bg-orange-500/10 dark:text-orange-100", icon: <PauseCircle className="h-5 w-5 text-orange-600 dark:text-orange-300" /> },
+  rejected: { label: "Rejected", cls: "border-red-200 bg-red-50 text-red-900 dark:border-red-400/30 dark:bg-red-500/10 dark:text-red-100", icon: <XCircle className="h-5 w-5 text-red-600 dark:text-red-300" /> },
+};
+
+function OfferDecisionBanner({ o }: { o: any }) {
+  // A sent letter was approved first, so it shows as approved.
+  const style = DECISION_STYLE[o?.status === "sent" ? "approved" : o?.status];
+  if (!style) return null;
+  return (
+    <div className={cx("flex items-start gap-3 rounded-xl border px-4 py-3", style.cls)}>
+      {style.icon}
+      <div className="min-w-0">
+        <div className="text-sm font-semibold">
+          Offer letter {style.label.toLowerCase()}
+          {o.approver_name && ` by ${o.approver_name}`}
+          {o.decided_at && <span className="font-normal opacity-80"> · {relTime(o.decided_at)}</span>}
+        </div>
+        {o.decision_note && <div className="mt-0.5 text-sm whitespace-pre-wrap">{o.decision_note}</div>}
+        {o.status === "sent" && o.sent_at && <div className="mt-0.5 text-xs opacity-80">Emailed to {o.sent_to} {relTime(o.sent_at)}</div>}
+      </div>
+    </div>
+  );
+}
 
 function OfferLetter({ data, reload }: any) {
   const { user } = useAuth();
@@ -943,6 +1335,7 @@ function PayrollOfferDecision({ data, reload }: any) {
         <div className="text-sm text-slate-500">No offer letter is waiting for your decision.</div>
       ) : (
         <div className="space-y-3">
+          <OfferDecisionBanner o={o} />
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex-1 min-w-[12rem] text-sm">
               <div className="font-medium">{c.full_name}</div>
@@ -956,7 +1349,7 @@ function PayrollOfferDecision({ data, reload }: any) {
           {o.notes && <div className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">Notes from Onboarding: {o.notes}</div>}
           {o.decision_note && <div className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">Your note: {o.decision_note}</div>}
           {open && (
-            <div className="rounded-lg bg-amber-50 dark:bg-amber-500/10 p-3">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 dark:border-white/10 dark:bg-white/5 p-3">
               <div className="text-sm font-medium mb-2">{o.status === "on_hold" ? "This offer letter is on hold — approve or reject it when ready" : "Your approval is needed"}</div>
               {!mode ? (
                 <div className="flex flex-wrap gap-2">
@@ -964,11 +1357,11 @@ function PayrollOfferDecision({ data, reload }: any) {
                     Approve
                   </Button>
                   {o.status !== "on_hold" && (
-                    <Button variant="ghost" onClick={() => setMode("hold")}>
+                    <Button variant="warning" icon={<PauseCircle className="h-4 w-4" />} onClick={() => setMode("hold")}>
                       Hold…
                     </Button>
                   )}
-                  <Button variant="ghost" onClick={() => setMode("reject")}>
+                  <Button variant="danger" icon={<XCircle className="h-4 w-4" />} onClick={() => setMode("reject")}>
                     Reject…
                   </Button>
                 </div>
@@ -976,7 +1369,7 @@ function PayrollOfferDecision({ data, reload }: any) {
                 <div className="space-y-2">
                   <textarea className="input" rows={2} placeholder={mode === "hold" ? "Why is it on hold? What are you waiting for?" : "What needs to change?"} value={reason} onChange={(e) => setReason(e.target.value)} />
                   <div className="flex gap-2">
-                    <Button variant={mode === "reject" ? "danger" : "primary"} disabled={!reason.trim()} loading={busy} onClick={() => decide(mode)}>
+                    <Button variant={mode === "reject" ? "danger" : "warning"} disabled={!reason.trim()} loading={busy} onClick={() => decide(mode)}>
                       {mode === "hold" ? "Put on hold" : "Reject offer letter"}
                     </Button>
                     <Button variant="ghost" onClick={() => setMode("")}>
@@ -1056,6 +1449,11 @@ function OfferLetterFull({ data, reload }: any) {
 
   return (
     <div className="grid gap-4 lg:grid-cols-3">
+      {current && DECISION_STYLE[current.status === "sent" ? "approved" : current.status] && (
+        <div className="lg:col-span-3">
+          <OfferDecisionBanner o={current} />
+        </div>
+      )}
       <div className="lg:col-span-2 space-y-4">
         <Card title="Offer letter" subtitle="Onboarding uploads the finished offer letter once and sends it to Payroll for approval, then emails the approved letter to the candidate.">
           <ol className="flex flex-wrap gap-x-6 gap-y-2 text-xs mb-4">
@@ -1175,34 +1573,118 @@ function OfferLetterFull({ data, reload }: any) {
   );
 }
 
+/** A checklist item's typed answers (DSO contact, address, passport dates, job duties, …). */
+function FieldValues({ fields, values }: { fields: { key: string; label: string; kind: string }[]; values: Record<string, string> }) {
+  const shown = fields.filter((f) => values[f.key]);
+  if (!shown.length) return null;
+  return (
+    <dl className="mt-1.5 grid gap-x-4 gap-y-1 text-xs sm:grid-cols-[auto_1fr]">
+      {shown.map((f) => (
+        <Fragment key={f.key}>
+          <dt className="text-slate-500">{f.label}</dt>
+          <dd className="text-slate-800 dark:text-slate-100 break-words">
+            {f.kind === "textarea" ? (
+              <ol className="list-decimal pl-4 space-y-0.5">
+                {values[f.key]
+                  .split("\n")
+                  .map((l) => l.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, "").trim())
+                  .filter(Boolean)
+                  .map((l, n) => (
+                    <li key={n}>{l}</li>
+                  ))}
+              </ol>
+            ) : f.kind === "date" ? (
+              fmtDate(`${values[f.key]}T12:00:00`, { month: "short", day: "numeric", year: "numeric" })
+            ) : (
+              values[f.key]
+            )}
+          </dd>
+        </Fragment>
+      ))}
+    </dl>
+  );
+}
+
+const CHECKLIST_ONLY_ROLES = ["recruiter", "payroll"];
+
 function Documents({ data, reload }: any) {
   const { user } = useAuth();
   const toast = useToast();
   const c = data.candidate;
   const d = data.documents;
   const { data: preview } = useApi<any>(!d.request ? `/api/candidates/${c.id}/documents/checklist-preview` : null, [c.id]);
-  const canVerify = user && ["onboarding", "ta_lead", "admin"].includes(user.role);
-  const canDownload = user && (["onboarding", "ta_lead", "admin"].includes(user.role) || (user.role === "recruiter" && c.owner_id === user.id));
+  // Onboarding, TA leads and admins view, download and verify documents; recruiters only see the checklist.
+  const canVerify = !!user && ["onboarding", "ta_lead", "admin"].includes(user.role);
+  const canOpen = canVerify;
+  const [viewing, setViewing] = useState<{ item: any; url: string; type: string } | null>(null);
+  const [rejecting, setRejecting] = useState<any>(null);
+  const [rejectNote, setRejectNote] = useState("");
+  const [missingOpen, setMissingOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => setRejectNote(""), [rejecting]);
 
-  async function download(item: any) {
+  async function fetchFile(item: any, asView: boolean): Promise<Blob> {
+    const res = await fetch(`/api/candidates/${c.id}/documents/${item.id}/download${asView ? "?view=true" : ""}`, { headers: { Authorization: `Bearer ${getToken()}` } });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+    return res.blob();
+  }
+  async function view(item: any) {
     try {
-      const res = await fetch(`/api/candidates/${c.id}/documents/${item.id}/download`, { headers: { Authorization: `Bearer ${getToken()}` } });
-      if (!res.ok) throw new Error((await res.json()).detail || res.statusText);
-      const blob = await res.blob();
-      window.open(URL.createObjectURL(blob), "_blank");
+      const blob = await fetchFile(item, true);
+      setViewing({ item, url: URL.createObjectURL(blob), type: blob.type || item.content_type || "" });
     } catch (e) {
       toast("error", errMsg(e));
     }
   }
-  async function verify(item: any, approve: boolean) {
-    const note = approve ? "" : prompt("Reason for rejection (shown to the candidate)") || "";
-    if (!approve && !note) return;
+  function closeViewer() {
+    if (viewing) URL.revokeObjectURL(viewing.url);
+    setViewing(null);
+  }
+  async function download(item: any) {
     try {
-      await post(`/api/candidates/${c.id}/documents/${item.id}/verify`, { approve, note });
-      toast("success", approve ? "Verified" : "Rejected — candidate will see the note in the portal");
+      const url = URL.createObjectURL(await fetchFile(item, false));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = item.filename || "document";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      toast("error", errMsg(e));
+    }
+  }
+  async function verify(item: any) {
+    try {
+      await post(`/api/candidates/${c.id}/documents/${item.id}/verify`, { approve: true, note: "" });
+      toast("success", "Verified");
       reload();
     } catch (e) {
       toast("error", errMsg(e));
+    }
+  }
+  async function reject() {
+    setBusy(true);
+    try {
+      await post(`/api/candidates/${c.id}/documents/${rejecting.id}/verify`, { approve: false, note: rejectNote.trim() });
+      toast("success", "Rejected — the candidate will see the note in the portal");
+      setRejecting(null);
+      reload();
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function emailMissing() {
+    setBusy(true);
+    try {
+      const r = await post<{ sent_to: string; items: string[] }>(`/api/candidates/${c.id}/documents/email-missing`);
+      toast("success", `Emailed ${r.sent_to} about ${r.items.length} missing item${r.items.length === 1 ? "" : "s"}`);
+      setMissingOpen(false);
+      reload();
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -1214,7 +1696,7 @@ function Documents({ data, reload }: any) {
       <Card title="Documents" subtitle="Requested automatically once the process is explained, the comfort check is done and consent is recorded.">
         {preview?.items?.length ? (
           <>
-            <div className="text-sm mb-2">Based on {c.work_authorization} · {c.preferred_type}, the checklist will be:</div>
+            <div className="text-sm mb-2">Every candidate gets this checklist:</div>
             <ul className="text-sm list-disc pl-5 space-y-0.5">
               {preview.items.map((i: any) => (
                 <li key={i.doc_type}>{i.label}</li>
@@ -1244,13 +1726,25 @@ function Documents({ data, reload }: any) {
     );
 
   const req = d.request;
+  // Recruiters and Payroll only see the checklist (no secure portal or candidate folder).
+  const isRecruiter = !!user && CHECKLIST_ONLY_ROLES.includes(user.role);
+  const missing = d.items.filter((i: any) => i.required && ["missing", "rejected"].includes(i.status));
   return (
-    <div className="grid gap-4 lg:grid-cols-3">
+    <div className={cx("grid gap-4", !isRecruiter && "lg:grid-cols-3")}>
       <Card
-        className="lg:col-span-2"
+        className={isRecruiter ? undefined : "lg:col-span-2"}
         title="Document checklist"
         subtitle={`Requested ${fmtDate(req.created_at)} · ${req.reminders_sent} reminder(s) sent${req.escalated ? " · escalated" : ""}`}
-        actions={<Badge tone={req.status === "verified" ? "green" : req.status === "complete" ? "blue" : "amber"}>{humanize(req.status)}</Badge>}
+        actions={
+          <div className="flex items-center gap-2">
+            {canVerify && missing.length > 0 && (
+              <Button size="sm" icon={<Mail className="h-3.5 w-3.5" />} onClick={() => setMissingOpen(true)}>
+                Email missing documents ({missing.length})
+              </Button>
+            )}
+            <Badge tone={req.status === "verified" ? "green" : req.status === "complete" ? "blue" : "amber"}>{humanize(req.status)}</Badge>
+          </div>
+        }
       >
         <div className="divide-y divide-slate-100 dark:divide-white/5">
           {d.items.map((i: any) => (
@@ -1259,28 +1753,35 @@ function Documents({ data, reload }: any) {
               <div className="flex-1 min-w-[12rem]">
                 <div className="text-sm">{i.label}</div>
                 <div className="text-[11px] text-slate-500">
-                  {humanize(i.status)}
+                  {i.status === "uploaded" && !i.file_types?.length ? "Submitted" : humanize(i.status)}
+                  {i.file_types?.length > 0 && ` · ${i.file_types.join(" or ")}`}
                   {i.filename && ` · ${i.filename}`}
-                  {i.expiry_date && ` · expires ${fmtDate(i.expiry_date, { month: "short", day: "numeric", year: "numeric" })}`}
+                  {i.expiry_date && ` · expires ${fmtDate(`${i.expiry_date}T12:00:00`, { month: "short", day: "numeric", year: "numeric" })}`}
                   {i.handled_by === "immigration" && " · coordinated by authorized team"}
                 </div>
                 {i.validation?.warnings?.length > 0 && <div className="text-[11px] text-amber-700 dark:text-amber-300">{i.validation.warnings.join("; ")}</div>}
                 {i.validation?.errors?.length > 0 && i.status === "rejected" && <div className="text-[11px] text-red-700 dark:text-red-300">{i.validation.errors.join("; ")}</div>}
                 {i.review_note && <div className="text-[11px] text-red-700 dark:text-red-300">Review note: {i.review_note}</div>}
+                {i.field_values && <FieldValues fields={i.fields || []} values={i.field_values} />}
               </div>
-              {i.filename && canDownload && (
-                <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" />} onClick={() => download(i)}>
-                  Open
-                </Button>
+              {i.filename && canOpen && (
+                <>
+                  <Button size="sm" variant="ghost" icon={<Eye className="h-3.5 w-3.5" />} onClick={() => view(i)}>
+                    View
+                  </Button>
+                  <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" />} onClick={() => download(i)}>
+                    Download
+                  </Button>
+                </>
               )}
-              {canVerify && ["uploaded", "rejected", "verified"].includes(i.status) && i.filename && (
+              {canVerify && ["uploaded", "rejected", "verified"].includes(i.status) && i.uploaded_at && (
                 <>
                   {i.status !== "verified" && (
-                    <Button size="sm" variant="success" onClick={() => verify(i, true)}>
+                    <Button size="sm" variant="success" onClick={() => verify(i)}>
                       Verify
                     </Button>
                   )}
-                  <Button size="sm" variant="ghost" onClick={() => verify(i, false)}>
+                  <Button size="sm" variant="ghost" onClick={() => setRejecting(i)}>
                     Reject
                   </Button>
                 </>
@@ -1289,26 +1790,125 @@ function Documents({ data, reload }: any) {
           ))}
         </div>
       </Card>
-      <div className="space-y-4">
-        <Card title="Secure portal">
-          <div className="text-xs text-slate-500 mb-1">Personal link sent to the candidate (expires {fmtDate(req.expires_at)}):</div>
-          <a href={d.portal_url} target="_blank" rel="noreferrer" className="text-xs break-all text-brand-700 dark:text-brand-200 hover:underline">
-            {d.portal_url}
-          </a>
-          <div className="mt-3 text-xs text-slate-500">Uploads are checked automatically (type, size, expiry). Content is verified by Onboarding / HR.</div>
-        </Card>
-        {d.folder && (
-          <Card title="Candidate folder">
-            <div className="text-xs font-mono break-all">{d.folder.path}/</div>
-            <ul className="mt-2 text-xs font-mono text-slate-600 dark:text-slate-300 space-y-0.5">
-              {d.folder.subfolders.map((s: string) => (
-                <li key={s}>└ {s}</li>
-              ))}
-            </ul>
-            <div className="mt-2 text-[11px] text-slate-500">Access: {d.folder.acl.join(", ")}</div>
-          </Card>
-        )}
-      </div>
+      {!isRecruiter && (
+        <div className="space-y-4">
+          {d.portal_url && (
+            <Card title="Secure portal">
+              <div className="text-xs text-slate-500 mb-1">Personal link sent to the candidate (expires {fmtDate(req.expires_at)}):</div>
+              <a href={d.portal_url} target="_blank" rel="noreferrer" className="text-xs break-all text-brand-700 dark:text-brand-200 hover:underline">
+                {d.portal_url}
+              </a>
+              <div className="mt-3 text-xs text-slate-500">Uploads are checked automatically (type, size, expiry). Content is verified by Onboarding / HR.</div>
+            </Card>
+          )}
+          {d.folder && (
+            <Card title="Candidate folder">
+              <div className="text-xs font-mono break-all">{d.folder.path}/</div>
+              <ul className="mt-2 text-xs font-mono text-slate-600 dark:text-slate-300 space-y-0.5">
+                {d.folder.subfolders.map((s: string) => (
+                  <li key={s}>└ {s}</li>
+                ))}
+              </ul>
+              <div className="mt-2 text-[11px] text-slate-500">Access: {d.folder.acl.join(", ")}</div>
+            </Card>
+          )}
+        </div>
+      )}
+
+      {viewing && (
+        <Modal
+          open
+          wide
+          onClose={closeViewer}
+          title={`${viewing.item.label} · ${viewing.item.filename}`}
+          footer={
+            <>
+              <Button variant="ghost" onClick={closeViewer}>
+                Close
+              </Button>
+              <Button icon={<Download className="h-4 w-4" />} onClick={() => download(viewing.item)}>
+                Download
+              </Button>
+              {canVerify && viewing.item.status !== "verified" && (
+                <Button
+                  variant="success"
+                  onClick={() => {
+                    verify(viewing.item);
+                    closeViewer();
+                  }}
+                >
+                  Verify
+                </Button>
+              )}
+            </>
+          }
+        >
+          {viewing.type === "application/pdf" ? (
+            <iframe title={viewing.item.label} src={viewing.url} className="h-[70vh] w-full rounded-lg border border-slate-200 dark:border-white/10" />
+          ) : viewing.type.startsWith("image/") ? (
+            <img src={viewing.url} alt={viewing.item.label} className="mx-auto max-h-[70vh] rounded-lg" />
+          ) : (
+            <div className="text-sm text-slate-500">This file type can't be previewed here. Use Download to open it.</div>
+          )}
+        </Modal>
+      )}
+
+      <Modal
+        open={!!rejecting}
+        onClose={() => setRejecting(null)}
+        title={`Reject · ${rejecting?.label || ""}`}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setRejecting(null)}>
+              Cancel
+            </Button>
+            <Button variant="primary" loading={busy} disabled={!rejectNote.trim()} onClick={reject}>
+              Reject
+            </Button>
+          </>
+        }
+      >
+        <Field label="Reason" hint="Shown to the candidate in the portal">
+          <textarea className="input" rows={3} value={rejectNote} onChange={(e) => setRejectNote(e.target.value)} placeholder="e.g. The back of the card is missing" />
+        </Field>
+      </Modal>
+
+      <Modal
+        open={missingOpen}
+        onClose={() => setMissingOpen(false)}
+        title="Email missing documents"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setMissingOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="primary" loading={busy} icon={<Send className="h-4 w-4" />} disabled={!c.email} onClick={emailMissing}>
+              Send email
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-sm">
+          <p>
+            {c.email ? (
+              <>
+                {c.full_name} will get an email at <span className="font-medium">{c.email}</span> listing these items, with their secure link to upload them:
+              </>
+            ) : (
+              "This candidate has no email address."
+            )}
+          </p>
+          <ul className="list-disc pl-5 space-y-0.5">
+            {missing.map((i: any) => (
+              <li key={i.id}>
+                {i.label}
+                {i.status === "rejected" && <span className="text-xs text-red-700 dark:text-red-300"> · needs another upload</span>}
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-slate-500">If the link has expired (or expires within 2 days), a fresh expiry is set before sending.</p>
+        </div>
+      </Modal>
     </div>
   );
 }
@@ -1511,14 +2111,21 @@ function DelegateModal({ open, onClose, candidateId, onDone }: any) {
   const [subject, setSubject] = useState("");
   const [description, setDescription] = useState("");
   const [ack, setAck] = useState(true);
+  const [busy, setBusy] = useState(false);
   async function save() {
+    if (busy) return;
+    setBusy(true); // creating the ticket can take a few seconds (it may email the candidate); one click, one ticket
     try {
       await post(`/api/candidates/${candidateId}/delegate`, { team, subject, description, acknowledge_candidate: ack });
       toast("success", `Delegated to ${TEAM_LABELS[team]}`);
+      setSubject("");
+      setDescription("");
       onDone();
       onClose();
     } catch (e) {
       toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
     }
   }
   return (
@@ -1531,7 +2138,7 @@ function DelegateModal({ open, onClose, candidateId, onDone }: any) {
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="primary" disabled={!subject} onClick={save}>
+          <Button variant="primary" disabled={!subject || busy} loading={busy} onClick={save}>
             Create ticket
           </Button>
         </>

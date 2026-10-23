@@ -87,6 +87,7 @@ def approve(db: Session, d: Draft, user: User) -> Draft:
     ready for the recruiter to copy and send manually.
     """
     c = db.get(Candidate, d.candidate_id) if d.candidate_id else None
+    previous = d.status
     d.compliance = _check(d, c)
     if d.compliance["blocked"]:
         d.status = "blocked"
@@ -108,7 +109,13 @@ def approve(db: Session, d: Draft, user: User) -> Draft:
         db.flush()
         return d
     if d.sequence_id is None and c is not None:
-        send_draft(db, d, user)
+        try:
+            send_draft(db, d, user)
+        except OutreachError:
+            # Nothing went out (e.g. the outreach cap): leave the draft awaiting approval so it can be retried.
+            d.status, d.approved_at, d.approved_by = previous, None, None
+            db.flush()
+            raise
     db.flush()
     return d
 

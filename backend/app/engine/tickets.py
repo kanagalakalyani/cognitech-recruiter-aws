@@ -71,12 +71,12 @@ def _acknowledge(db: Session, t: Ticket, c: Candidate, user_id: int | None) -> N
         db.add(Interaction(candidate_id=c.id, type="email_out", direction="out", subject=subject, body=body, meta={"email_id": rec.id, "auto": True}))
 
 
-def resolve(db: Session, t: Ticket, resolution: str, user_id: int | None) -> Ticket:
+def resolve(db: Session, t: Ticket, resolution: str, user_id: int | None, notify_requester: bool = True) -> Ticket:
     t.status = "resolved"
     t.resolution = resolution
     t.resolved_at = now()
     audit(db, "ticket.resolved", "ticket", t.id, user_id, {})
-    if t.requested_by:
+    if t.requested_by and notify_requester:
         notify(db, f"Ticket resolved: {t.subject}", resolution[:300], user_ids=[t.requested_by], link=f"/delegation?ticket={t.id}")
     db.flush()
     return t
