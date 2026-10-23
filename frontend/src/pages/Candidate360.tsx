@@ -17,6 +17,7 @@ import {
   Linkedin,
   Lock,
   Mail,
+  PauseCircle,
   MessageSquare,
   Moon,
   Phone,
@@ -44,6 +45,13 @@ const PROFILE_VIEW_ROLES = ["onboarding", "payroll", "admin"];
 const TYPES = ["W-2", "C2C", "Either"];
 const ARRANGEMENTS = ["Remote", "Hybrid", "Onsite", "Flexible"];
 const SOURCES = ["LinkedIn", "Job Posting", "Cold Call", "Cold Email", "Recruitment Post", "Referral", "Database", "Other"];
+
+// Offer letter decisions shown next to the candidate's name: approved green, on hold orange, rejected red.
+const OFFER_DECISION_BADGE: Record<string, { label: string; tone: string }> = {
+  approved: { label: "Approved", tone: "green" },
+  on_hold: { label: "Hold", tone: "orange" },
+  rejected: { label: "Rejected", tone: "red" },
+};
 
 export default function Candidate360() {
   const { id } = useParams();
@@ -92,6 +100,9 @@ export default function Candidate360() {
   if (error) return <ErrorBox error={error} />;
   if (!data || !meta) return <Loading />;
   const c = data.candidate;
+  // Payroll's decision on the current offer letter (newest that hasn't been replaced) shows in place of the stage.
+  const currentOffer = (data.offer_letters || []).find((o: any) => o.status !== "superseded");
+  const offerDecision = currentOffer && OFFER_DECISION_BADGE[currentOffer.status];
 
   async function act(fn: () => Promise<any>, ok: string) {
     try {
@@ -121,7 +132,13 @@ export default function Candidate360() {
           <div className="flex-1 min-w-[16rem]">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-xl font-semibold">{c.full_name}</h1>
-              <StageBadge stage={c.stage} />
+              {offerDecision ? (
+                <span title={`Pipeline stage: ${STAGE_LABELS[c.stage] || c.stage}`}>
+                  <Badge tone={offerDecision.tone}>{offerDecision.label}</Badge>
+                </span>
+              ) : (
+                <StageBadge stage={c.stage} />
+              )}
               {c.hot_reply && (
                 <Badge tone="red">
                   <Flame className="h-3 w-3" /> Hot reply
@@ -1250,9 +1267,36 @@ function ProcessConsent({ data, meta, staff, reload }: any) {
 // ---------------------------------------------------------------------------
 // Onboarding and TA leads (and admins) get the full tab; Payroll only records its decision and never sees the PDF.
 const OFFER_ROLES = ["onboarding", "ta_lead", "payroll", "admin"];
-const OFFER_TONE: Record<string, string> = { uploaded: "blue", pending_approval: "amber", on_hold: "amber", approved: "green", rejected: "red", superseded: "gray", sent: "green" };
+const OFFER_TONE: Record<string, string> = { uploaded: "blue", pending_approval: "blue", on_hold: "orange", approved: "green", rejected: "red", superseded: "gray", sent: "green" };
 const ROLE_LABEL: Record<string, string> = { payroll: "Payroll" };
 const OFFER_LABEL: Record<string, string> = { uploaded: "Ready to submit", pending_approval: "Waiting for approval", on_hold: "On hold", approved: "Approved", rejected: "Rejected", superseded: "Replaced", sent: "Sent to candidate" };
+
+// Payroll's decision at the top of the Offer letter tab: approved green, on hold orange, rejected red.
+const DECISION_STYLE: Record<string, { label: string; cls: string; icon: ReactNode }> = {
+  approved: { label: "Approved", cls: "border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-400/30 dark:bg-emerald-500/10 dark:text-emerald-100", icon: <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-300" /> },
+  on_hold: { label: "On hold", cls: "border-orange-200 bg-orange-50 text-orange-900 dark:border-orange-400/30 dark:bg-orange-500/10 dark:text-orange-100", icon: <PauseCircle className="h-5 w-5 text-orange-600 dark:text-orange-300" /> },
+  rejected: { label: "Rejected", cls: "border-red-200 bg-red-50 text-red-900 dark:border-red-400/30 dark:bg-red-500/10 dark:text-red-100", icon: <XCircle className="h-5 w-5 text-red-600 dark:text-red-300" /> },
+};
+
+function OfferDecisionBanner({ o }: { o: any }) {
+  // A sent letter was approved first, so it shows as approved.
+  const style = DECISION_STYLE[o?.status === "sent" ? "approved" : o?.status];
+  if (!style) return null;
+  return (
+    <div className={cx("flex items-start gap-3 rounded-xl border px-4 py-3", style.cls)}>
+      {style.icon}
+      <div className="min-w-0">
+        <div className="text-sm font-semibold">
+          Offer letter {style.label.toLowerCase()}
+          {o.approver_name && ` by ${o.approver_name}`}
+          {o.decided_at && <span className="font-normal opacity-80"> · {relTime(o.decided_at)}</span>}
+        </div>
+        {o.decision_note && <div className="mt-0.5 text-sm whitespace-pre-wrap">{o.decision_note}</div>}
+        {o.status === "sent" && o.sent_at && <div className="mt-0.5 text-xs opacity-80">Emailed to {o.sent_to} {relTime(o.sent_at)}</div>}
+      </div>
+    </div>
+  );
+}
 
 function OfferLetter({ data, reload }: any) {
   const { user } = useAuth();
@@ -1291,6 +1335,7 @@ function PayrollOfferDecision({ data, reload }: any) {
         <div className="text-sm text-slate-500">No offer letter is waiting for your decision.</div>
       ) : (
         <div className="space-y-3">
+          <OfferDecisionBanner o={o} />
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex-1 min-w-[12rem] text-sm">
               <div className="font-medium">{c.full_name}</div>
@@ -1304,7 +1349,7 @@ function PayrollOfferDecision({ data, reload }: any) {
           {o.notes && <div className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">Notes from Onboarding: {o.notes}</div>}
           {o.decision_note && <div className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">Your note: {o.decision_note}</div>}
           {open && (
-            <div className="rounded-lg bg-amber-50 dark:bg-amber-500/10 p-3">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 dark:border-white/10 dark:bg-white/5 p-3">
               <div className="text-sm font-medium mb-2">{o.status === "on_hold" ? "This offer letter is on hold — approve or reject it when ready" : "Your approval is needed"}</div>
               {!mode ? (
                 <div className="flex flex-wrap gap-2">
@@ -1312,11 +1357,11 @@ function PayrollOfferDecision({ data, reload }: any) {
                     Approve
                   </Button>
                   {o.status !== "on_hold" && (
-                    <Button variant="ghost" onClick={() => setMode("hold")}>
+                    <Button variant="warning" icon={<PauseCircle className="h-4 w-4" />} onClick={() => setMode("hold")}>
                       Hold…
                     </Button>
                   )}
-                  <Button variant="ghost" onClick={() => setMode("reject")}>
+                  <Button variant="danger" icon={<XCircle className="h-4 w-4" />} onClick={() => setMode("reject")}>
                     Reject…
                   </Button>
                 </div>
@@ -1324,7 +1369,7 @@ function PayrollOfferDecision({ data, reload }: any) {
                 <div className="space-y-2">
                   <textarea className="input" rows={2} placeholder={mode === "hold" ? "Why is it on hold? What are you waiting for?" : "What needs to change?"} value={reason} onChange={(e) => setReason(e.target.value)} />
                   <div className="flex gap-2">
-                    <Button variant={mode === "reject" ? "danger" : "primary"} disabled={!reason.trim()} loading={busy} onClick={() => decide(mode)}>
+                    <Button variant={mode === "reject" ? "danger" : "warning"} disabled={!reason.trim()} loading={busy} onClick={() => decide(mode)}>
                       {mode === "hold" ? "Put on hold" : "Reject offer letter"}
                     </Button>
                     <Button variant="ghost" onClick={() => setMode("")}>
@@ -1404,6 +1449,11 @@ function OfferLetterFull({ data, reload }: any) {
 
   return (
     <div className="grid gap-4 lg:grid-cols-3">
+      {current && DECISION_STYLE[current.status === "sent" ? "approved" : current.status] && (
+        <div className="lg:col-span-3">
+          <OfferDecisionBanner o={current} />
+        </div>
+      )}
       <div className="lg:col-span-2 space-y-4">
         <Card title="Offer letter" subtitle="Onboarding uploads the finished offer letter once and sends it to Payroll for approval, then emails the approved letter to the candidate.">
           <ol className="flex flex-wrap gap-x-6 gap-y-2 text-xs mb-4">
@@ -1555,6 +1605,8 @@ function FieldValues({ fields, values }: { fields: { key: string; label: string;
   );
 }
 
+const CHECKLIST_ONLY_ROLES = ["recruiter", "payroll"];
+
 function Documents({ data, reload }: any) {
   const { user } = useAuth();
   const toast = useToast();
@@ -1674,7 +1726,8 @@ function Documents({ data, reload }: any) {
     );
 
   const req = d.request;
-  const isRecruiter = user?.role === "recruiter";
+  // Recruiters and Payroll only see the checklist (no secure portal or candidate folder).
+  const isRecruiter = !!user && CHECKLIST_ONLY_ROLES.includes(user.role);
   const missing = d.items.filter((i: any) => i.required && ["missing", "rejected"].includes(i.status));
   return (
     <div className={cx("grid gap-4", !isRecruiter && "lg:grid-cols-3")}>
@@ -2058,14 +2111,21 @@ function DelegateModal({ open, onClose, candidateId, onDone }: any) {
   const [subject, setSubject] = useState("");
   const [description, setDescription] = useState("");
   const [ack, setAck] = useState(true);
+  const [busy, setBusy] = useState(false);
   async function save() {
+    if (busy) return;
+    setBusy(true); // creating the ticket can take a few seconds (it may email the candidate); one click, one ticket
     try {
       await post(`/api/candidates/${candidateId}/delegate`, { team, subject, description, acknowledge_candidate: ack });
       toast("success", `Delegated to ${TEAM_LABELS[team]}`);
+      setSubject("");
+      setDescription("");
       onDone();
       onClose();
     } catch (e) {
       toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
     }
   }
   return (
@@ -2078,7 +2138,7 @@ function DelegateModal({ open, onClose, candidateId, onDone }: any) {
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="primary" disabled={!subject} onClick={save}>
+          <Button variant="primary" disabled={!subject || busy} loading={busy} onClick={save}>
             Create ticket
           </Button>
         </>

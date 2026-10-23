@@ -227,7 +227,7 @@ def test_onboarding_emails_missing_documents_with_the_link(client, auth, db, mak
     r = client.post(url, headers=auth("onboarding"))
     assert r.status_code == 200, r.text
     assert "Current I-20" not in r.json()["items"] and "Passport" in r.json()["items"]
-    mail = db.query(OutboundEmail).filter_by(candidate_id=c.id).order_by(OutboundEmail.id.desc()).first()
+    mail = db.query(OutboundEmail).filter(OutboundEmail.candidate_id == c.id, OutboundEmail.subject.like("Reminder%")).one()
     assert "Passport" in mail.text and "Current I-20" not in mail.text and f"/portal/{req.token}" in mail.text
     db.expire_all()
     assert db.get(DocumentRequest, req.id).expires_at > now()  # link renewed
@@ -287,3 +287,30 @@ def test_workflow_dry_run(client, auth, db, make_candidate):
 
 def test_openapi_available(client):
     assert client.get("/openapi.json").status_code == 200
+
+
+def test_payroll_sees_the_document_checklist_only(client, auth, db, make_candidate):
+    from app.engine import documents
+
+    c = make_candidate(stage="onboarding")  # on the roster, so Payroll can open it
+    grant_consent(db, c)
+    req = documents.create_request(db, c)
+    assert fill_item(db, req.items[0])["ok"]
+    db.commit()
+    docs = client.get(f"/api/candidates/{c.id}", headers=auth("payroll")).json()["documents"]
+    assert docs["items"] and docs["portal_url"] is None and docs["folder"] is None
+    assert all("field_values" not in i for i in docs["items"])
+    assert client.get(f"/api/candidates/{c.id}/documents/{req.items[0].id}/download", headers=auth("payroll")).status_code == 403
+    assert client.get(f"/api/candidates/{c.id}", headers=auth("onboarding")).json()["documents"]["portal_url"]
+
+
+def test_delegate_twice_makes_one_ticket(client, auth, db, make_candidate):
+    c = make_candidate(stage="contacted")
+    db.commit()
+    body = {"team": "payroll", "subject": "Pay schedule question", "description": "When is payday?", "acknowledge_candidate": False}
+    first = client.post(f"/api/candidates/{c.id}/delegate", json=body, headers=auth("recruiter"))
+    second = client.post(f"/api/candidates/{c.id}/delegate", json=body, headers=auth("recruiter"))
+    assert first.status_code == second.status_code == 200 and first.json()["id"] == second.json()["id"]
+    other = client.post(f"/api/candidates/{c.id}/delegate", json={**body, "subject": "Another question"}, headers=auth("recruiter"))
+    assert other.json()["id"] != first.json()["id"]
+    assert db.query(Ticket).filter_by(candidate_id=c.id, kind="candidate_question").count() == 2

@@ -165,7 +165,7 @@ def offer_approval_page(token: str, db: Session = Depends(get_db)):
         when = to_local(aware(o.decided_at)).strftime("%b %d, %Y %I:%M %p") if o.decided_at else ""
         return _page("Offer letter " + o.status.replace("_", " "), info + f"<p>This offer letter has already been <b>{esc(o.status.replace('_', ' '))}</b> {esc(when)}.</p>")
     if o.status == "on_hold":
-        info += f"<p style='background:#fef3c7;padding:8px 12px;border-radius:8px'>You put this offer letter on hold: {esc(o.decision_note)}</p>"
+        info += f"<p style='background:#ffedd5;color:#9a3412;padding:8px 12px;border-radius:8px'>You put this offer letter on hold: {esc(o.decision_note)}</p>"
     btn = "border-radius:8px;padding:10px 16px;font-size:14px;cursor:pointer"
     form = (
         "<form method=post style='margin-top:16px'>"
@@ -173,9 +173,9 @@ def offer_approval_page(token: str, db: Session = Depends(get_db)):
         "<span>I confirm my approval for this offer letter to be issued to the candidate.</span></label>"
         "<textarea name=note rows=3 placeholder='Note (required to reject or hold)' style='width:100%;margin-top:12px;box-sizing:border-box;padding:8px;border:1px solid #d1d5db;border-radius:8px'></textarea>"
         "<div style='display:flex;gap:8px;margin-top:12px'>"
-        f"<button name=decision value=approve style='background:#0f3d5e;color:#fff;border:0;{btn}'>Approve</button>"
-        + ("" if o.status == "on_hold" else f"<button name=decision value=hold formnovalidate style='background:#fff;color:#b45309;border:1px solid #b45309;{btn}'>Hold</button>")
-        + f"<button name=decision value=reject formnovalidate style='background:#fff;color:#b91c1c;border:1px solid #b91c1c;{btn}'>Reject</button>"
+        f"<button name=decision value=approve style='background:#059669;color:#fff;border:0;{btn}'>Approve</button>"
+        + ("" if o.status == "on_hold" else f"<button name=decision value=hold formnovalidate style='background:#f97316;color:#fff;border:0;{btn}'>Hold</button>")
+        + f"<button name=decision value=reject formnovalidate style='background:#dc2626;color:#fff;border:0;{btn}'>Reject</button>"
         "</div></form>"
     )
     return _page("Offer letter approval", info + form)

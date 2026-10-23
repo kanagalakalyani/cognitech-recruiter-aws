@@ -4,7 +4,7 @@ from __future__ import annotations
 import csv
 import io
 import json
-from datetime import date
+from datetime import date, timedelta
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
@@ -251,14 +251,14 @@ def get_360(cid: int, request: Request, db: Session = Depends(get_db), u: User =
         "sequences": [row(s) for s in db.query(Sequence).filter_by(candidate_id=cid).order_by(Sequence.id.desc()).all()],
         "documents": {
             "request": row(req) if req else None,
-            # Recruiters don't handle the secure portal or the candidate folder.
-            "portal_url": documents.portal_url(req) if req and u.role != "recruiter" else None,
+            # Recruiters and Payroll don't handle the secure portal or the candidate folder.
+            "portal_url": documents.portal_url(req) if req and u.role not in CHECKLIST_ONLY_ROLES else None,
             # Typed answers (date of birth, address, …) follow the same rule as opening the files.
             "items": [
                 {**row(i, exclude={"storage_key"} if can_open_documents(u, c) else {"storage_key", "field_values"}), **documents.spec_for(i).to_dict()}
                 for i in (req.items if req else [])
             ],
-            "folder": row(folder) if folder and u.role != "recruiter" else None,
+            "folder": row(folder) if folder and u.role not in CHECKLIST_ONLY_ROLES else None,
         },
         "consent": [row(x, exclude={"token"}) for x in consent],
         "offer_letters": [
@@ -604,6 +604,17 @@ def delegate(cid: int, body: DelegateIn, db: Session = Depends(get_db), u: User 
     c = get_candidate_for(db, u, cid)
     if body.team not in TEAMS:
         raise HTTPException(422)
+    # A repeated submit (double click, retry) returns the ticket just created instead of making another.
+    recent = (
+        db.query(Ticket)
+        .filter(
+            Ticket.candidate_id == cid, Ticket.team == body.team, Ticket.subject == body.subject, Ticket.requested_by == u.id,
+            Ticket.status != "resolved", Ticket.created_at >= now() - timedelta(minutes=2),
+        )
+        .first()
+    )
+    if recent:
+        return row(recent)
     t = tickets.create_ticket(db, body.team, "candidate_question", body.subject, body.description, c, u.id, body.acknowledge_candidate)
     db.commit()
     return row(t)
@@ -646,6 +657,7 @@ def snooze(cid: int, days: int = 1, db: Session = Depends(get_db), u: User = Dep
 # Documents (staff side)
 # ---------------------------------------------------------------------------
 DOCUMENT_REVIEWERS = ("onboarding", "ta_lead")  # plus admin; they view, download and verify documents
+CHECKLIST_ONLY_ROLES = ("recruiter", "payroll")  # see the checklist only: no secure portal link or candidate folder
 
 
 def can_open_documents(u: User, c: Candidate) -> bool:
