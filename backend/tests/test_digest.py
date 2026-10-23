@@ -86,7 +86,10 @@ def test_team_rollup_for_ta_lead(db, users, make_candidate, make_requirement):
     assert "Team at a glance" in html
 
 
-def test_send_logs_delivery_and_is_idempotent(db, users, make_candidate, make_requirement):
+def test_send_logs_delivery_and_is_idempotent(db, users, make_candidate, make_requirement, monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "api_url", "https://recruiter.example.com")  # tracking needs a public API address
     _scenario(db, users, make_candidate, make_requirement)
     entry = send_digest(db, users["recruiter"])
     assert entry.status == "sent" and entry.counts["new_requirements"] == 1
@@ -149,7 +152,10 @@ def test_one_click_actions_and_unsubscribe(db, client, users, make_candidate, ma
     assert db.get(User, users["recruiter"].id).digest_enabled is False
 
 
-def test_open_and_click_tracking(db, client, users, make_requirement):
+def test_open_and_click_tracking(db, client, users, make_requirement, monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "api_url", "https://recruiter.example.com")  # tracking needs a public API address
     make_requirement(created_at=now() - timedelta(hours=1))
     entry = send_digest(db, users["recruiter"])
     db.commit()
@@ -157,7 +163,7 @@ def test_open_and_click_tracking(db, client, users, make_requirement):
     assert client.get(f"/api/t/o/{email.id}.gif").headers["content-type"] == "image/gif"
     import re
 
-    href = re.search(r'href="(http://localhost:8000/api/t/c/[^"]+)"', email.html).group(1)
+    href = re.search(r'href="(https://recruiter.example.com/api/t/c/[^"]+)"', email.html).group(1)
     r = client.get(urlparse(href).path + "?" + urlparse(href).query, follow_redirects=False)
     assert r.status_code == 302
     db.expire_all()
@@ -181,3 +187,37 @@ def test_cron_validation_checks_every_field():
 
     assert validate("30 7 * * mon-fri") and validate("*/15 7-18 * * mon-fri")
     assert not validate("99 * * * *") and not validate("5 x * * *") and not validate("0 25 * * *") and not validate("* * *")
+
+
+def test_local_setup_sends_plain_links_with_proper_headers(db, users, make_requirement, monkeypatch):
+    from app import mail
+    from app.config import get_settings
+
+    sent = {}
+    monkeypatch.setattr(get_settings(), "mail_backend", "smtp")
+
+    class FakeSMTP:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def starttls(self):
+            pass
+
+        def login(self, *a):
+            pass
+
+        def send_message(self, msg):
+            sent["msg"] = msg
+
+    monkeypatch.setattr(mail.smtplib, "SMTP", FakeSMTP)
+    make_requirement(created_at=now() - timedelta(hours=1))
+    entry = send_digest(db, users["recruiter"])  # API address is localhost in tests
+    email = db.get(OutboundEmail, entry.email_id)
+    assert "/api/t/c/" not in email.html and "/api/t/o/" not in email.html  # no tracking links or pixel
+    assert sent["msg"]["Date"] and sent["msg"]["Message-ID"].endswith("@cognitech.example>")

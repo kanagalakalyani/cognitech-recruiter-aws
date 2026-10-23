@@ -160,14 +160,20 @@ def check_outreach(db: Session, candidate: Candidate, body: str) -> OutreachChec
         return OutreachCheck(False, f"Outreach cap reached ({cap} emails in 7 days)")
     if recent and aware(recent[0].sent_at) > t - timedelta(hours=min_gap):
         return OutreachCheck(False, f"Last email was sent less than {min_gap}h ago")
-    h = body_hash(body)
-    dup = (
-        db.query(OutboundEmail)
-        .filter(OutboundEmail.candidate_id == candidate.id, OutboundEmail.body_hash == h, OutboundEmail.status == "sent")
-        .first()
-    )
-    if dup:
-        return OutreachCheck(False, "An identical message was already sent to this candidate")
+    identical_days = int(get_setting(db, "outreach.identical_block_days"))
+    if identical_days > 0:
+        dup = (
+            db.query(OutboundEmail)
+            .filter(
+                OutboundEmail.candidate_id == candidate.id,
+                OutboundEmail.body_hash == body_hash(body),
+                OutboundEmail.status == "sent",
+                OutboundEmail.sent_at >= t - timedelta(days=identical_days),
+            )
+            .first()
+        )
+        if dup:
+            return OutreachCheck(False, f"An identical message was already sent to this candidate in the last {identical_days} days. Edit the draft before sending it again.")
     return OutreachCheck(True)
 
 

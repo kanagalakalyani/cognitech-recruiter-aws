@@ -22,6 +22,7 @@ DEFAULTS: dict[str, Any] = {
     # Outreach guardrails
     "outreach.max_per_candidate_7d": 3,
     "outreach.min_hours_between": 48,
+    "outreach.identical_block_days": 30,  # 0 = never block a repeat of an identical message
     "outreach.sequence_offsets_days": [0, 3, 7],
     # Documents
     "documents.reminder_interval_hours": 48,

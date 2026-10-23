@@ -174,6 +174,26 @@ def test_outreach_cap_and_identical_block(db, make_candidate, users, clock):
     assert not check_outreach(db, c, d.body).allowed  # identical
     set_setting(db, "outreach.max_per_candidate_7d", 1)
     assert "cap" in check_outreach(db, c, "new text").reason
+    set_setting(db, "outreach.max_per_candidate_7d", 50)
+    set_setting(db, "outreach.identical_block_days", 0)  # repeats allowed
+    assert check_outreach(db, c, d.body).allowed
+    set_setting(db, "outreach.identical_block_days", 1)  # the repeat was more than a day ago
+    assert check_outreach(db, c, d.body).allowed
+
+
+def test_draft_refused_by_the_cap_stays_awaiting_approval(db, make_candidate, users):
+    import pytest
+
+    c = make_candidate()
+    set_setting(db, "outreach.max_per_candidate_7d", 1)
+    first = outreach.create_draft(db, "follow_up", c, None, users["recruiter"])
+    outreach.approve(db, first, users["recruiter"])
+    second = outreach.create_draft(db, "reengagement", c, None, users["recruiter"])
+    before = second.status
+    with pytest.raises(outreach.OutreachError, match="cap"):
+        outreach.approve(db, second, users["recruiter"])
+    assert second.status == before and second.approved_at is None and second.approved_by is None
+    assert db.query(OutboundEmail).filter_by(draft_id=second.id).count() == 0
 
 
 def test_sla_breach_notifies_once(db, make_candidate, users, clock):
