@@ -43,9 +43,10 @@ def run(sample: bool = True, reset: bool = False) -> dict:
     create_all()
     db = SessionLocal()
     try:
-        from .sample_data import seed_sample, seed_users
+        from .sample_data import DEMO_USERS, seed_sample, seed_users
 
-        seed_users(db)
+        seed_users(db)  # the live users, active
+        seed_users(db, DEMO_USERS, active=False)  # the original demo users, kept but inactive
         seed_reference(db)
         out = {"reference": True}
         from ..models import Candidate

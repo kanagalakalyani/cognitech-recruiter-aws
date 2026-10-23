@@ -48,7 +48,8 @@ USERS = [
     ("Varun Thota", "varun@cognitek.example", "recruiter"),
 ]
 
-# One user per role (and three recruiters), used by the test suite
+# The original demo users: one per role (and three recruiters). The app seeds them inactive, so only the
+# live users can sign in; the test suite seeds them active.
 DEMO_USERS = [
     ("Dana Whitfield", "dana.whitfield@cognitech.example", "ta_lead"),
     ("Priya Raman", "priya.raman@cognitech.example", "recruiter"),
@@ -109,12 +110,13 @@ STAGE_PLAN = (
 TINY_PDF = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Count 0>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n" + b" " * 1200
 
 
-def seed_users(db: Session, users: list[tuple[str, str, str]] = USERS) -> dict[str, User]:
+def seed_users(db: Session, users: list[tuple[str, str, str]] = USERS, active: bool = True) -> dict[str, User]:
+    """Create any missing users. `active` only applies to new users, so an admin's later change sticks."""
     out = {}
     for name, email, role in users:
         u = db.query(User).filter_by(email=email).one_or_none()
         if u is None:
-            u = User(name=name, email=email, role=role)
+            u = User(name=name, email=email, role=role, is_active=active)
             db.add(u)
         out[role if role not in out else email] = u
     db.flush()
@@ -156,7 +158,7 @@ def _sample_field(key: str, c: Candidate, t) -> str:
 def seed_sample(db: Session) -> dict:
     rnd = random.Random(42)
     t = now()
-    users = {u.email: u for u in db.query(User).all()}
+    users = {u.email: u for u in db.query(User).filter(User.is_active.is_(True)).all()}
     recruiters = [u for u in users.values() if u.role == "recruiter"]
     if not recruiters:
         return {"candidates": 0, "requirements": 0}

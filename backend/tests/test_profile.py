@@ -145,3 +145,23 @@ def test_backfill_sets_start_date_from_sent_offer_letter(db, make_candidate, use
     db.commit()
     backfill_profiles(db)
     assert c.employment_start_date == date(2026, 2, 3) and kept.employment_start_date == date(2026, 1, 5)
+
+
+def test_app_seeds_live_users_active_and_demo_users_inactive(db):
+    from app.models import User
+    from app.seed.sample_data import DEMO_USERS, USERS, seed_users
+
+    # A fresh database, as the app seeds it: live users active, demo users inactive.
+    for u in db.query(User).all():
+        db.delete(u)
+    db.flush()
+    seed_users(db)
+    seed_users(db, DEMO_USERS, active=False)
+    active = {u.email for u in db.query(User).filter_by(is_active=True)}
+    assert active == {e for _, e, _ in USERS}
+    assert db.query(User).filter_by(is_active=False).count() == len(DEMO_USERS)
+    # An admin's later change is kept on the next start.
+    priya = db.query(User).filter_by(email="priya.raman@cognitech.example").one()
+    priya.is_active = True
+    seed_users(db, DEMO_USERS, active=False)
+    assert priya.is_active
