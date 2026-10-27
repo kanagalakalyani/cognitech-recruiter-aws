@@ -289,3 +289,64 @@ def test_rejected_offer_resolves_the_ticket(client, auth, db, users, make_candid
     client.post(f"/api/candidates/{c.id}/offer-letters/{oid}/decision", json={"decision": "reject", "note": "Wrong rate"}, headers=auth("payroll"))
     t = db.query(Ticket).filter_by(candidate_id=c.id, kind="offer_approval").one()
     assert t.status == "resolved" and t.resolution == "Offer letter rejected: Wrong rate"
+
+
+def _sent(client, auth, db, users, make_candidate):
+    c, oid = _approved(client, auth, db, users, make_candidate)
+    r = client.post(f"/api/candidates/{c.id}/offer-letters/{oid}/send", json={}, headers=auth("onboarding"))
+    assert r.status_code == 200, r.text
+    return c, oid
+
+
+def _review_token(db, c, subject="Your offer letter%"):
+    e = db.query(OutboundEmail).filter_by(to_email=c.email, kind="candidate").filter(OutboundEmail.subject.like(subject)).one()
+    url = next(w for w in e.text.split() if "/offer/" in w)
+    return url.split("/offer/")[1]
+
+
+def test_candidate_requests_changes_and_onboarding_sends_a_revision(client, auth, db, users, make_candidate):
+    from app.models import Notification
+
+    c, oid = _sent(client, auth, db, users, make_candidate)
+    h = auth("onboarding")
+    # A new letter can't be uploaded while the candidate hasn't asked for changes.
+    assert _upload(client, h, c.id).status_code == 422
+
+    token = _review_token(db, c)
+    page = client.get(f"/api/public/offer/{token}").json()
+    assert page["response"] is None and page["latest"] and not page["revised"]
+    assert client.get(f"/api/public/offer/{token}/file").content.startswith(b"%PDF")
+    # A change request needs a note.
+    assert client.post(f"/api/public/offer/{token}", json={"action": "changes", "note": " "}).status_code == 422
+    r = client.post(f"/api/public/offer/{token}", json={"action": "changes", "note": "Start date Nov 10 please"})
+    assert r.status_code == 200 and r.json()["response"] == "changes_requested"
+    assert db.query(Notification).filter_by(user_id=users["onboarding"].id).filter(Notification.title.like("%asked for changes%")).count() == 1
+    # Answering twice is refused.
+    assert client.post(f"/api/public/offer/{token}", json={"action": "accept"}).status_code == 409
+
+    # Onboarding uploads a revision; it can't go to Payroll, it goes straight to the candidate.
+    rev = _upload(client, h, c.id).json()
+    assert rev["revision_of"] == oid and rev["status"] == "uploaded"
+    r = client.post(f"/api/candidates/{c.id}/offer-letters/{rev['id']}/submit", json={"approver_id": users["payroll"].id}, headers=h)
+    assert r.status_code == 422 and "Payroll" in r.json()["detail"]
+    r = client.post(f"/api/candidates/{c.id}/offer-letters/{rev['id']}/send", json={}, headers=h)
+    assert r.status_code == 200 and r.json()["status"] == "sent", r.text
+    assert db.query(OutboundEmail).filter_by(to_email=c.email, kind="candidate").filter(OutboundEmail.subject.like("Your revised offer letter%")).count() == 1
+
+    # Admins and Payroll are told a revised letter went out.
+    for role in ("admin", "payroll"):
+        n = db.query(Notification).filter_by(user_id=users[role].id).filter(Notification.title.like("Revised offer letter sent%")).one()
+        assert f"{users['onboarding'].name} sent a revised offer letter to {c.full_name}" in n.body
+
+    # The old link now points the candidate to the newer letter; the new one can be accepted.
+    assert client.get(f"/api/public/offer/{token}").json()["latest"] is False
+    assert client.post(f"/api/public/offer/{token}", json={"action": "accept"}).status_code == 409
+    new_token = _review_token(db, c, "Your revised offer letter%")
+    assert client.get(f"/api/public/offer/{new_token}").json()["revised"] is True
+    assert client.post(f"/api/public/offer/{new_token}", json={"action": "accept"}).json()["response"] == "accepted"
+    db.expire_all()
+    assert db.get(OfferLetter, rev["id"]).candidate_response == "accepted"
+
+
+def test_candidate_offer_link_is_signed(client):
+    assert client.get("/api/public/offer/not-a-token").status_code == 404

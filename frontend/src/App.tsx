@@ -21,6 +21,7 @@ const Compliance = lazy(() => import("./pages/Compliance"));
 const Settings = lazy(() => import("./pages/Settings"));
 const Portal = lazy(() => import("./pages/Portal"));
 const Consent = lazy(() => import("./pages/Consent"));
+const OfferReview = lazy(() => import("./pages/OfferReview"));
 
 function Protected({ children }: { children: ReactNode }) {
   const { user, loading } = useAuth();
@@ -45,6 +46,7 @@ export default function App() {
               <Route path="/login" element={<Login />} />
               <Route path="/portal/:token" element={<Portal />} />
               <Route path="/consent/:token" element={<Consent />} />
+              <Route path="/offer/:token" element={<OfferReview />} />
               <Route path="/" element={<Protected><HomeRoute /></Protected>} />
               <Route path="/tasks" element={<Protected><TaskMap /></Protected>} />
               <Route path="/workflows" element={<Protected><Workflows /></Protected>} />

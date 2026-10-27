@@ -1271,6 +1271,15 @@ const OFFER_TONE: Record<string, string> = { uploaded: "blue", pending_approval:
 const ROLE_LABEL: Record<string, string> = { payroll: "Payroll" };
 const OFFER_LABEL: Record<string, string> = { uploaded: "Ready to submit", pending_approval: "Waiting for approval", on_hold: "On hold", approved: "Approved", rejected: "Rejected", superseded: "Replaced", sent: "Sent to candidate" };
 
+// The badge for a letter: Payroll's decision, then the candidate's answer once it has been sent.
+function offerBadge(o: any): { label: string; tone: string } {
+  if (o.status === "sent" && o.candidate_response === "accepted") return { label: "Accepted by candidate", tone: "green" };
+  if (o.status === "sent" && o.candidate_response === "changes_requested") return { label: "Changes requested", tone: "orange" };
+  if (o.status === "uploaded" && o.revision_of) return { label: "Ready to send", tone: "blue" };
+  if (o.status === "approved" && o.approver_name) return { label: `Approved by ${o.approver_name}`, tone: "green" };
+  return { label: OFFER_LABEL[o.status], tone: OFFER_TONE[o.status] };
+}
+
 // Payroll's decision at the top of the Offer letter tab: approved green, on hold orange, rejected red.
 const DECISION_STYLE: Record<string, { label: string; cls: string; icon: ReactNode }> = {
   approved: { label: "Approved", cls: "border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-400/30 dark:bg-emerald-500/10 dark:text-emerald-100", icon: <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-300" /> },
@@ -1396,6 +1405,9 @@ function OfferLetterFull({ data, reload }: any) {
   const history = letters.filter((o) => o !== current);
   const canEdit = !!user && ["onboarding", "admin"].includes(user.role);
   const canOpen = !!user && ["onboarding", "ta_lead", "admin"].includes(user.role);
+  // The candidate asked for changes to the letter they were sent; Onboarding sends a revision without Payroll.
+  const changesAsked = current?.status === "sent" && current.candidate_response === "changes_requested";
+  const revisedPending = !!current?.revision_of && current.status === "uploaded";
 
   const [file, setFile] = useState<File | null>(null);
   const [fileKey, setFileKey] = useState(0); // remount the file input to clear it after upload
@@ -1423,37 +1435,53 @@ function OfferLetterFull({ data, reload }: any) {
     const form = new FormData();
     form.append("file", file);
     form.append("notes", notes);
-    if (await run(() => api(`/api/candidates/${c.id}/offer-letters`, { method: "POST", form }), "Offer letter uploaded — now send it to Payroll for approval")) {
+    const ok = changesAsked ? "Revised offer letter uploaded — now send it to the candidate" : "Offer letter uploaded — now send it to Payroll for approval";
+    if (await run(() => api(`/api/candidates/${c.id}/offer-letters`, { method: "POST", form }), ok)) {
       setFile(null);
       setFileKey((k: number) => k + 1);
       setNotes("");
     }
   }
-  async function open(o: any) {
+  const [viewing, setViewing] = useState<{ o: any; url: string } | null>(null);
+  async function fetchFile(o: any, asView: boolean): Promise<Blob> {
+    const res = await fetch(`/api/candidates/${c.id}/offer-letters/${o.id}/download${asView ? "?view=true" : ""}`, { headers: { Authorization: `Bearer ${getToken()}` } });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+    return res.blob();
+  }
+  async function view(o: any) {
     try {
-      const res = await fetch(`/api/candidates/${c.id}/offer-letters/${o.id}/download`, { headers: { Authorization: `Bearer ${getToken()}` } });
-      if (!res.ok) throw new Error((await res.json()).detail || res.statusText);
-      window.open(URL.createObjectURL(await res.blob()), "_blank");
+      setViewing({ o, url: URL.createObjectURL(await fetchFile(o, true)) });
+    } catch (e) {
+      toast("error", errMsg(e));
+    }
+  }
+  function closeViewer() {
+    if (viewing) URL.revokeObjectURL(viewing.url);
+    setViewing(null);
+  }
+  async function download(o: any) {
+    try {
+      const url = URL.createObjectURL(await fetchFile(o, false));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = o.filename || "offer_letter.pdf";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) {
       toast("error", errMsg(e));
     }
   }
   const submit = () => run(() => post(`/api/candidates/${c.id}/offer-letters/${current.id}/submit`, { approver_id: Number(approverId) }), "Sent to Payroll for approval — the approver has been emailed");
   const send = () =>
-    run(() => post(`/api/candidates/${c.id}/offer-letters/${current.id}/send`, { message }), `Offer letter emailed to ${c.email}`).then((ok) => {
+    run(() => post(`/api/candidates/${c.id}/offer-letters/${current.id}/send`, { message }), `${revisedPending ? "Revised offer letter" : "Offer letter"} emailed to ${c.email}`).then((ok) => {
       if (ok) setMessage("");
     });
 
-  const step = !current ? 1 : current.status === "uploaded" ? 2 : ["pending_approval", "on_hold"].includes(current.status) ? 3 : current.status === "approved" ? 4 : current.status === "sent" ? 5 : 1;
+  const step = !current ? 1 : revisedPending ? 4 : current.status === "uploaded" ? 2 : ["pending_approval", "on_hold"].includes(current.status) ? 3 : current.status === "approved" ? 4 : current.status === "sent" ? 5 : 1;
   const steps = ["Upload offer letter", "Send to Payroll", "Payroll approves", "Send to candidate"];
 
   return (
     <div className="grid gap-4 lg:grid-cols-3">
-      {current && DECISION_STYLE[current.status === "sent" ? "approved" : current.status] && (
-        <div className="lg:col-span-3">
-          <OfferDecisionBanner o={current} />
-        </div>
-      )}
       <div className="lg:col-span-2 space-y-4">
         <Card title="Offer letter" subtitle="Onboarding uploads the finished offer letter once and sends it to Payroll for approval, then emails the approved letter to the candidate.">
           <ol className="flex flex-wrap gap-x-6 gap-y-2 text-xs mb-4">
@@ -1473,16 +1501,19 @@ function OfferLetterFull({ data, reload }: any) {
                   <div className="text-sm font-medium">{current.filename}</div>
                   <div className="text-[11px] text-slate-500">
                     Uploaded {fmtDateTime(current.uploaded_at)} by {current.uploaded_by_name || "—"}
-                    {current.submitted_at && ` · sent to ${current.approver_name} ${relTime(current.submitted_at)}`}
-                    {current.decided_at && ` · ${OFFER_LABEL[current.status].toLowerCase()} ${relTime(current.decided_at)}${current.decided_via === "email" ? " via email" : ""}`}
-                    {current.sent_at && ` · emailed to ${current.sent_to} by ${current.sent_by_name || "—"} ${relTime(current.sent_at)}`}
                   </div>
                 </div>
-                <Badge tone={OFFER_TONE[current.status]}>{OFFER_LABEL[current.status]}</Badge>
+                {current.revision_of ? <Badge tone="blue">Revised</Badge> : current.status === "sent" && current.approver_name && <Badge tone="green">Approved by {current.approver_name}</Badge>}
+                <Badge tone={offerBadge(current).tone}>{offerBadge(current).label}</Badge>
                 {canOpen && (
-                  <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" />} onClick={() => open(current)}>
-                    Open
-                  </Button>
+                  <>
+                    <Button size="sm" variant="ghost" icon={<Eye className="h-3.5 w-3.5" />} onClick={() => view(current)}>
+                      View
+                    </Button>
+                    <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" />} onClick={() => download(current)}>
+                      Download
+                    </Button>
+                  </>
                 )}
               </div>
               {current.notes && <div className="text-xs text-slate-600 dark:text-slate-300 mt-2 whitespace-pre-wrap">Notes: {current.notes}</div>}
@@ -1492,10 +1523,18 @@ function OfferLetterFull({ data, reload }: any) {
                   {current.decision_note}
                 </div>
               )}
+              {changesAsked && (
+                <div className="mt-3 rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs text-orange-900 dark:border-orange-400/30 dark:bg-orange-500/10 dark:text-orange-100">
+                  <div className="font-semibold">
+                    {c.full_name.split(" ")[0]} asked for changes · {fmtDateTime(current.responded_at)}
+                  </div>
+                  <div className="mt-0.5 whitespace-pre-wrap">“{current.candidate_note}”</div>
+                </div>
+              )}
             </div>
           )}
 
-          {canEdit && current?.status === "uploaded" && (
+          {canEdit && current?.status === "uploaded" && !current.revision_of && (
             <div className="flex flex-wrap items-end gap-2 mb-4">
               <div className="flex-1 min-w-[14rem]">
                 <Field label="Payroll approver">
@@ -1536,11 +1575,32 @@ function OfferLetterFull({ data, reload }: any) {
             </div>
           )}
 
-          {canEdit && (!current || current.status === "rejected") && (
+          {canEdit && revisedPending && (
+            <div className="rounded-lg bg-sky-50 dark:bg-sky-500/10 p-3 mb-4 space-y-2">
+              <div className="text-sm font-medium">Revised letter — ready to send to the candidate</div>
+              {c.email_opt_out ? (
+                <div className="text-xs text-red-700 dark:text-red-300">{c.full_name} has unsubscribed from emails. Share the offer letter another way.</div>
+              ) : !c.email ? (
+                <div className="text-xs text-red-700 dark:text-red-300">Add the candidate's email address to send the offer letter.</div>
+              ) : (
+                <>
+                  <div className="text-xs text-slate-600 dark:text-slate-300">
+                    It goes straight to <b>{c.email}</b>. No Payroll approval is needed; admins and Payroll are notified once it's sent.
+                  </div>
+                  <textarea className="input" rows={2} placeholder="Add a personal note to the email (optional)" value={message} onChange={(e) => setMessage(e.target.value)} />
+                  <Button variant="primary" icon={<Send className="h-4 w-4" />} loading={busy} onClick={send}>
+                    Send revised letter to candidate
+                  </Button>
+                </>
+              )}
+            </div>
+          )}
+
+          {canEdit && (!current || current.status === "rejected" || changesAsked) && (
             <div className="space-y-2">
-              <div className="text-sm font-medium">{current ? "Upload a corrected offer letter" : "Upload the offer letter"}</div>
+              <div className="text-sm font-medium">{changesAsked ? "Upload the revised offer letter" : current ? "Upload a corrected offer letter" : "Upload the offer letter"}</div>
               <input key={fileKey} type="file" accept="application/pdf,.pdf" className="block text-sm text-slate-600 dark:text-slate-300 file:mr-3 file:cursor-pointer file:rounded-lg file:border file:border-solid file:border-slate-300 file:bg-white file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-slate-700 hover:file:bg-slate-50 dark:file:border-white/15 dark:file:bg-white/5 dark:file:text-slate-200" onChange={(e) => setFile(e.target.files?.[0] || null)} />
-              <textarea className="input" rows={2} placeholder="Notes for Payroll (optional): rate, start date, client…" value={notes} onChange={(e) => setNotes(e.target.value)} />
+              <textarea className="input" rows={2} placeholder={changesAsked ? "Notes (optional): what changed in this version" : "Notes for Payroll (optional): rate, start date, client…"} value={notes} onChange={(e) => setNotes(e.target.value)} />
               <Button icon={<Upload className="h-4 w-4" />} disabled={!file} loading={busy} onClick={upload}>
                 Upload PDF
               </Button>
@@ -1560,15 +1620,45 @@ function OfferLetterFull({ data, reload }: any) {
               <li key={o.id} className="text-xs">
                 <div className="flex items-center gap-2">
                   <span className="flex-1 truncate">{o.filename}</span>
-                  <Badge tone={OFFER_TONE[o.status]}>{OFFER_LABEL[o.status]}</Badge>
+                  <Badge tone={offerBadge(o).tone}>{offerBadge(o).label}</Badge>
                 </div>
-                <div className="text-slate-500">{fmtDateTime(o.uploaded_at)}</div>
-                {o.decision_note && <div className="text-slate-500">“{o.decision_note}”</div>}
+                <div className="flex items-start gap-2">
+                  <div className="flex-1 min-w-0">
+                    <div className="text-slate-500">{fmtDateTime(o.uploaded_at)}</div>
+                    {(o.candidate_note || o.decision_note) && <div className="text-slate-500">“{o.candidate_note || o.decision_note}”</div>}
+                  </div>
+                  {canOpen && (
+                    <Button size="sm" variant="ghost" icon={<Eye className="h-3.5 w-3.5" />} onClick={() => view(o)}>
+                      View
+                    </Button>
+                  )}
+                </div>
               </li>
             ))}
           </ul>
         )}
       </Card>
+
+      {viewing && (
+        <Modal
+          open
+          wide
+          onClose={closeViewer}
+          title={`Offer letter · ${viewing.o.filename}`}
+          footer={
+            <>
+              <Button variant="ghost" onClick={closeViewer}>
+                Close
+              </Button>
+              <Button icon={<Download className="h-4 w-4" />} onClick={() => download(viewing.o)}>
+                Download
+              </Button>
+            </>
+          }
+        >
+          <iframe title={viewing.o.filename} src={viewing.url} className="h-[70vh] w-full rounded-lg border border-slate-200 dark:border-white/10" />
+        </Modal>
+      )}
     </div>
   );
 }

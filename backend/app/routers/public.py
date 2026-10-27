@@ -1,4 +1,4 @@
-"""Unauthenticated endpoints: document portal, e-consent, unsubscribe, digest one-click actions, email tracking.
+"""Unauthenticated endpoints: document portal, e-consent, offer letter review, unsubscribe, digest one-click actions, email tracking.
 
 Every endpoint is authorised by an unguessable token (portal / consent) or an HMAC-signed token.
 """
@@ -200,6 +200,60 @@ def offer_approval_submit(token: str, decision: str = Form(...), note: str = For
     if decision == "hold":
         return _page("Offer letter on hold", "<p>Onboarding has been notified with your note. You can approve or reject it later from this link or in the app.</p>")
     return _page("Offer letter rejected", "<p>Onboarding has been notified with your note so they can upload a corrected version.</p>")
+
+
+# ---------------------------------------------------------------------------
+# Offer letter review (link emailed to the candidate): accept it or ask for changes
+# ---------------------------------------------------------------------------
+def _candidate_offer(db: Session, token: str):
+    from ..engine import offers
+
+    o = offers.from_candidate_token(db, token)
+    if o is None:
+        raise HTTPException(404, "This link is invalid or has expired")
+    return o
+
+
+@router.get("/public/offer/{token}")
+def candidate_offer(token: str, db: Session = Depends(get_db)):
+    from ..engine import offers
+
+    o = _candidate_offer(db, token)
+    c = db.get(Candidate, o.candidate_id)
+    return {
+        "first_name": c.full_name.split(" ")[0],
+        "filename": o.filename,
+        "revised": bool(o.revision_of),
+        "sent_at": aware(o.sent_at).isoformat() if o.sent_at else None,
+        "response": o.candidate_response,
+        "note": o.candidate_note or "",
+        "responded_at": aware(o.responded_at).isoformat() if o.responded_at else None,
+        "latest": offers.is_latest(db, o),
+    }
+
+
+@router.get("/public/offer/{token}/file")
+def candidate_offer_file(token: str, request: Request, download: bool = False, db: Session = Depends(get_db)):
+    from ..storage import get_storage
+
+    o = _candidate_offer(db, token)
+    audit(db, "offer.candidate_viewed", "candidate", o.candidate_id, None, {"offer_id": o.id}, client_ip(request))
+    db.commit()
+    disposition = "attachment" if download else "inline"
+    return Response(get_storage().get(o.storage_key), media_type=o.content_type, headers={"Content-Disposition": f'{disposition}; filename="{o.filename}"'})
+
+
+@router.post("/public/offer/{token}")
+def candidate_offer_respond(token: str, body: dict, request: Request, db: Session = Depends(get_db)):
+    from ..engine import offers
+
+    o = _candidate_offer(db, token)
+    try:
+        offers.respond(db, o, str(body.get("action") or ""), str(body.get("note") or ""), client_ip(request))
+    except offers.OfferError as e:
+        raise HTTPException(409 if o.candidate_response or not offers.is_latest(db, o) else 422, str(e))
+    db.commit()
+    return {"response": o.candidate_response}
 
 
 # ---------------------------------------------------------------------------

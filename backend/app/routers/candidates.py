@@ -9,7 +9,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -373,6 +373,11 @@ def log_call(cid: int, body: CallIn, db: Session = Depends(get_db), u: User = De
     c = get_candidate_for(db, u, cid)
     allowed = set(CandidateIn.model_fields) - {"resume_text", "owner_id"}
     updates = {k: v for k, v in (body.fields or {}).items() if k in allowed and v not in (None, "")}
+    # Form fields arrive as text; coerce them to the record's types (e.g. years of experience "5" -> 5.0).
+    try:
+        updates = CandidateIn(**updates).model_dump(include=set(updates))
+    except ValidationError as e:
+        raise HTTPException(422, "; ".join(f"{err['loc'][0]}: {err['msg']}" for err in e.errors()))
     if isinstance(updates.get("skills"), str):
         updates["skills"] = [s.strip() for s in updates["skills"].split(",") if s.strip()]
     for k, v in updates.items():
@@ -816,15 +821,16 @@ def send_offer_letter(cid: int, oid: int, body: OfferSendIn, db: Session = Depen
 
 
 @router.get("/{cid}/offer-letters/{oid}/download")
-def download_offer_letter(cid: int, oid: int, request: Request, db: Session = Depends(get_db), u: User = Depends(current_user)):
+def download_offer_letter(cid: int, oid: int, request: Request, view: bool = False, db: Session = Depends(get_db), u: User = Depends(current_user)):
     get_candidate_for(db, u, cid)
     o = _offer(db, cid, oid)
     # Payroll approves from the details Onboarding provides; the document itself stays with these roles.
     if u.role not in ("onboarding", "ta_lead", "admin"):
         raise HTTPException(403, "Only Onboarding, TA leads and admins can open offer letters")
-    audit(db, "offer.downloaded", "candidate", cid, u.id, {"offer_id": oid}, client_ip(request))
+    audit(db, "offer.viewed" if view else "offer.downloaded", "candidate", cid, u.id, {"offer_id": oid}, client_ip(request))
     db.commit()
-    return Response(get_storage().get(o.storage_key), media_type=o.content_type, headers={"Content-Disposition": f'inline; filename="{o.filename}"'})
+    disposition = "inline" if view else "attachment"
+    return Response(get_storage().get(o.storage_key), media_type=o.content_type, headers={"Content-Disposition": f'{disposition}; filename="{o.filename}"'})
 
 
 # ---------------------------------------------------------------------------

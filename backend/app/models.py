@@ -665,7 +665,8 @@ class OfferLetter(Base):
     """An offer letter PDF uploaded by Onboarding and approved by a Payroll team member.
 
     Lifecycle: uploaded -> pending_approval -> approved | rejected; approved -> sent once it has been
-    emailed to the candidate. The letter is uploaded once; a new version is only accepted after a rejection.
+    emailed to the candidate. The letter is uploaded once; a new version is only accepted after a rejection,
+    or after the candidate asks for changes (a revision, which Onboarding sends without Payroll approval).
     (Letters from before that rule may be "superseded".)
     """
 
@@ -690,5 +691,11 @@ class OfferLetter(Base):
     sent_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     sent_to: Mapped[str | None] = mapped_column(String(320), nullable=True)
     email_id: Mapped[str | None] = mapped_column(ForeignKey("outbound_emails.id"), nullable=True)
+    # The candidate's answer from the link in the offer email: accepted / changes_requested.
+    candidate_response: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    candidate_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    responded_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    # A revised letter points at the sent letter the candidate asked to change; it goes out without Payroll approval.
+    revision_of: Mapped[int | None] = mapped_column(ForeignKey("offer_letters.id"), nullable=True)
 
     candidate = relationship("Candidate")
