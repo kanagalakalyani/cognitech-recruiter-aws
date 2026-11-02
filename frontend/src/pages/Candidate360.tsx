@@ -216,6 +216,7 @@ export default function Candidate360() {
             { key: "process", label: "Process & consent" },
             { key: "documents", label: "Documents", count: data.documents.items.length || undefined },
             ...(user && OFFER_ROLES.includes(user.role) ? [{ key: "offer", label: "Offer letter", count: data.offer_letters?.filter((o: any) => o.status === "pending_approval").length || undefined }] : []),
+            ...(user && I983_ROLES.includes(user.role) ? [{ key: "i983", label: "I983 Form", count: i983Count(data.i983_forms || [], user) || undefined }] : []),
             { key: "outreach", label: "Outreach", count: data.drafts.filter((d: any) => ["pending_approval", "blocked", "manual_send"].includes(d.status)).length || undefined },
             { key: "timeline", label: "Timeline", count: data.timeline.length },
             { key: "tickets", label: "Tickets", count: data.tickets.length || undefined },
@@ -237,6 +238,7 @@ export default function Candidate360() {
         {tab === "process" && <ProcessConsent data={data} meta={meta} staff={staff} reload={reload} />}
         {tab === "documents" && <Documents data={data} reload={reload} />}
         {tab === "offer" && user && OFFER_ROLES.includes(user.role) && <OfferLetter data={data} reload={reload} />}
+        {tab === "i983" && user && I983_ROLES.includes(user.role) && <I983Tab data={data} reload={reload} />}
         {tab === "outreach" && <Outreach data={data} reload={reload} />}
         {tab === "timeline" && <Timeline items={data.timeline} />}
         {tab === "tickets" && <Tickets items={data.tickets} />}
@@ -1657,6 +1659,593 @@ function OfferLetterFull({ data, reload }: any) {
           }
         >
           <iframe title={viewing.o.filename} src={viewing.url} className="h-[70vh] w-full rounded-lg border border-slate-200 dark:border-white/10" />
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Form I-983: Onboarding (or Immigration) requests it, the candidate uploads it filled from the emailed link,
+// Onboarding downloads it, uploads the signed form and emails it back. TA leads and admins can view.
+// Three kinds: initial, 6- or 12-month evaluation, exit. A signed exit evaluation is approved by Payroll before it is
+// sent; Payroll only records that decision here and never sees the PDF (like the offer letter).
+const I983_ROLES = ["onboarding", "immigration", "ta_lead", "payroll", "admin"];
+const I983_TONE: Record<string, string> = {
+  requested: "blue",
+  submitted: "orange",
+  signed: "blue",
+  pending_approval: "blue",
+  on_hold: "orange",
+  approved: "green",
+  rejected: "red",
+  completed: "green",
+};
+const I983_LABEL: Record<string, string> = {
+  requested: "Waiting for candidate",
+  submitted: "Filled form received",
+  signed: "Signed, ready to send",
+  pending_approval: "Waiting for Payroll",
+  on_hold: "On hold",
+  approved: "Approved, ready to send",
+  rejected: "Rejected by Payroll",
+  completed: "Signed form sent",
+};
+const I983_FILE_LABEL: Record<string, string> = { blank: "Blank form", filled: "Filled by candidate", signed: "Signed form" };
+const I983_KINDS = [
+  { key: "initial", label: "Initial I-983" },
+  { key: "evaluation", label: "6 or 12 month evaluation" },
+  { key: "exit", label: "Exit evaluation (needs Payroll approval)" },
+];
+
+// The badge for a form: where it is, then the candidate's answer once the signed form has been sent.
+function i983Badge(f: any): { label: string; tone: string } {
+  if (f.status === "completed" && f.candidate_response === "accepted") return { label: "Accepted by candidate", tone: "green" };
+  if (f.status === "completed" && f.candidate_response === "changes_requested") return { label: "Changes requested", tone: "orange" };
+  if (f.status === "signed" && f.revision_of) return { label: "Revised, ready to send", tone: "blue" };
+  if (f.status === "signed" && f.needs_approval) return { label: "Signed, send to Payroll", tone: "blue" };
+  if (f.status === "approved" && f.approver_name) return { label: `Approved by ${f.approver_name}`, tone: "green" };
+  return { label: I983_LABEL[f.status], tone: I983_TONE[f.status] };
+}
+
+// What needs someone's attention: for Payroll, exit evaluations waiting on them; for Onboarding, the current form.
+function i983Count(forms: any[], user: any): number {
+  if (user?.role === "payroll") return forms.filter((f) => f.approver_id === user.id && ["pending_approval", "on_hold"].includes(f.status)).length;
+  const f = forms[0];
+  return f && (["submitted", "approved", "rejected"].includes(f.status) || (f.status === "completed" && f.candidate_response === "changes_requested")) ? 1 : 0;
+}
+
+function I983Tab({ data, reload }: any) {
+  const { user } = useAuth();
+  if (user?.role === "payroll") return <PayrollI983Decision data={data} reload={reload} />;
+  return <I983Full data={data} reload={reload} />;
+}
+
+// Payroll's view: approve, reject or hold the exit evaluations assigned to them.
+function PayrollI983Decision({ data, reload }: any) {
+  const { user } = useAuth();
+  const toast = useToast();
+  const c = data.candidate;
+  const f = (data.i983_forms || []).find((x: any) => x.approver_id === user?.id);
+  const [mode, setMode] = useState<"hold" | "reject" | null>(null);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function decide(decision: "approve" | "reject" | "hold") {
+    setBusy(true);
+    try {
+      await post(`/api/candidates/${c.id}/i983/${f.id}/decision`, { decision, note: decision === "approve" ? "" : reason });
+      toast("success", decision === "approve" ? "Exit evaluation approved" : decision === "hold" ? "Exit evaluation put on hold" : "Exit evaluation rejected");
+      setMode(null);
+      setReason("");
+      reload();
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const open = f && ["pending_approval", "on_hold"].includes(f.status);
+  return (
+    <Card title="Exit evaluation approval" subtitle="Onboarding has signed the exit evaluation (Form I-983) for this candidate. Approve it before it is sent, reject it, or put it on hold.">
+      {!f ? (
+        <div className="text-sm text-slate-500">No exit evaluation is waiting for your decision.</div>
+      ) : (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex-1 min-w-[12rem] text-sm">
+              Submitted by {f.approval_submitted_by_name || "Onboarding"} {f.approval_submitted_at && relTime(f.approval_submitted_at)}
+            </div>
+            <Badge tone={i983Badge(f).tone}>{i983Badge(f).label}</Badge>
+          </div>
+          {f.approval_notes && <div className="text-sm whitespace-pre-wrap rounded-lg bg-slate-50 dark:bg-white/5 p-3">{f.approval_notes}</div>}
+          {f.decision_note && <div className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">Your note: {f.decision_note}</div>}
+          {open && (
+            <div className="rounded-lg border border-slate-200 dark:border-white/10 p-3 space-y-2">
+              <div className="flex flex-wrap gap-2">
+                <Button variant="success" icon={<CheckCircle2 className="h-4 w-4" />} loading={busy && !mode} onClick={() => decide("approve")}>
+                  Approve
+                </Button>
+                {f.status !== "on_hold" && (
+                  <Button variant="warning" icon={<PauseCircle className="h-4 w-4" />} onClick={() => setMode("hold")}>
+                    Hold
+                  </Button>
+                )}
+                <Button variant="danger" icon={<XCircle className="h-4 w-4" />} onClick={() => setMode("reject")}>
+                  Reject
+                </Button>
+              </div>
+              {mode && (
+                <div className="space-y-2">
+                  <textarea className="input" rows={2} placeholder={mode === "hold" ? "Why is it on hold?" : "Why is it rejected?"} value={reason} onChange={(e) => setReason(e.target.value)} />
+                  <div className="flex justify-end gap-2">
+                    <Button variant="ghost" onClick={() => setMode(null)}>
+                      Cancel
+                    </Button>
+                    <Button variant={mode === "hold" ? "warning" : "danger"} disabled={!reason.trim()} loading={busy} onClick={() => decide(mode)}>
+                      {mode === "hold" ? "Put on hold" : "Reject exit evaluation"}
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
+const fileInputCls =
+  "block text-sm text-slate-600 dark:text-slate-300 file:mr-3 file:cursor-pointer file:rounded-lg file:border file:border-solid file:border-slate-300 file:bg-white file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-slate-700 hover:file:bg-slate-50 dark:file:border-white/15 dark:file:bg-white/5 dark:file:text-slate-200";
+
+function I983Full({ data, reload }: any) {
+  const { user } = useAuth();
+  const toast = useToast();
+  const c = data.candidate;
+  const forms: any[] = data.i983_forms || [];
+  const approvers: any[] = (data.offer_approvers || []).filter((a: any) => a.id !== user?.id);
+  const current = forms[0];
+  const history = forms.slice(1);
+  const canEdit = !!user && ["onboarding", "immigration", "admin"].includes(user.role);
+  // The candidate asked for changes to the signed form they were sent; Onboarding uploads a revised signed form.
+  const changesAsked = current?.status === "completed" && current.candidate_response === "changes_requested";
+  const canRequest = !current || (current.status === "completed" && !changesAsked);
+
+  const [file, setFile] = useState<File | null>(null);
+  const [fileKey, setFileKey] = useState(0); // remount the file input to clear it after upload
+  const [message, setMessage] = useState("");
+  const [correcting, setCorrecting] = useState(false);
+  const [correction, setCorrection] = useState("");
+  const [kind, setKind] = useState("initial");
+  const [months, setMonths] = useState("");
+  const [approverId, setApproverId] = useState("");
+  const [approvalNotes, setApprovalNotes] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [viewing, setViewing] = useState<{ f: any; kind: string; url: string } | null>(null);
+
+  function clearFile() {
+    setFile(null);
+    setFileKey((k: number) => k + 1);
+  }
+  async function run(fn: () => Promise<any>, ok: string) {
+    setBusy(true);
+    try {
+      await fn();
+      toast("success", ok);
+      reload();
+      return true;
+    } catch (e) {
+      toast("error", errMsg(e));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function request() {
+    const form = new FormData();
+    if (file && kind === "initial") form.append("file", file);
+    form.append("message", message);
+    form.append("kind", kind);
+    if (kind === "evaluation") form.append("eval_months", months);
+    if (await run(() => api(`/api/candidates/${c.id}/i983`, { method: "POST", form }), `I-983 request emailed to ${c.email}`)) {
+      clearFile();
+      setMessage("");
+      setKind("initial");
+      setMonths("");
+    }
+  }
+  async function uploadSigned() {
+    if (!file) return;
+    const form = new FormData();
+    form.append("file", file);
+    const ok = changesAsked
+      ? "Revised signed form uploaded — now send it to the candidate"
+      : current.needs_approval
+        ? "Signed form uploaded — now send it to Payroll for approval"
+        : "Signed form uploaded — now send it to the candidate";
+    if (await run(() => api(`/api/candidates/${c.id}/i983/${current.id}/signed`, { method: "POST", form }), ok)) clearFile();
+  }
+  const resend = () => run(() => post(`/api/candidates/${c.id}/i983/${current.id}/resend`), `Link re-sent to ${c.email}`);
+  const submitForApproval = () =>
+    run(() => post(`/api/candidates/${c.id}/i983/${current.id}/submit`, { approver_id: Number(approverId), notes: approvalNotes }), "Sent to Payroll for approval — the approver has been emailed").then((ok) => {
+      if (ok) setApprovalNotes("");
+    });
+  const sendBack = () =>
+    run(() => post(`/api/candidates/${c.id}/i983/${current.id}/corrections`, { note: correction }), "Sent back to the candidate for corrections").then((ok) => {
+      if (ok) {
+        setCorrecting(false);
+        setCorrection("");
+      }
+    });
+  const sendSigned = () =>
+    run(() => post(`/api/candidates/${c.id}/i983/${current.id}/send`, { message }), `${current.revision_of ? "Revised signed I-983" : "Signed I-983"} emailed to ${c.email}`).then((ok) => {
+      if (ok) setMessage("");
+    });
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(current.candidate_url);
+      toast("success", "Candidate link copied");
+    } catch {
+      toast("error", "Couldn't copy the link");
+    }
+  }
+
+  async function fetchFile(f: any, kind: string, asView: boolean): Promise<Blob> {
+    const res = await fetch(`/api/candidates/${c.id}/i983/${f.id}/${kind}${asView ? "?view=true" : ""}`, { headers: { Authorization: `Bearer ${getToken()}` } });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+    return res.blob();
+  }
+  const fileName = (f: any, kind: string) => f[`${kind}_filename`] || `i983_${kind}.pdf`;
+  async function view(f: any, kind: string) {
+    try {
+      setViewing({ f, kind, url: URL.createObjectURL(await fetchFile(f, kind, true)) });
+    } catch (e) {
+      toast("error", errMsg(e));
+    }
+  }
+  function closeViewer() {
+    if (viewing) URL.revokeObjectURL(viewing.url);
+    setViewing(null);
+  }
+  async function download(f: any, kind: string) {
+    try {
+      const url = URL.createObjectURL(await fetchFile(f, kind, false));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fileName(f, kind);
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      toast("error", errMsg(e));
+    }
+  }
+
+  const fileRow = (f: any, kind: string, sub: string) => (
+    <div key={kind} className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 dark:border-white/10 p-3">
+      <FileText className="h-4 w-4 text-[var(--series-1)]" />
+      <div className="flex-1 min-w-[12rem]">
+        <div className="text-sm font-medium break-all">{fileName(f, kind)}</div>
+        <div className="text-[11px] text-slate-500">
+          {I983_FILE_LABEL[kind]} · {sub}
+        </div>
+      </div>
+      <Button size="sm" variant="ghost" icon={<Eye className="h-3.5 w-3.5" />} onClick={() => view(f, kind)}>
+        View
+      </Button>
+      <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" />} onClick={() => download(f, kind)}>
+        Download
+      </Button>
+    </div>
+  );
+
+  const emailBlocked = c.email_opt_out ? `${c.full_name} has unsubscribed from emails. Share the I-983 another way.` : !c.email ? "Add the candidate's email address to send the I-983." : null;
+  // An exit evaluation has a Payroll approval step between signing and sending.
+  const withApproval = !!current?.needs_approval;
+  const stepOf: Record<string, number> = withApproval
+    ? { requested: 2, submitted: 3, rejected: 3, signed: 4, pending_approval: 4, on_hold: 4, approved: 5, completed: 6 }
+    : { requested: 2, submitted: 3, signed: 4, completed: 5 };
+  const step = !current ? 1 : changesAsked ? 3 : stepOf[current.status] || 1;
+  const steps = withApproval
+    ? ["Request from candidate", "Candidate uploads filled form", "Upload signed form", "Payroll approves", "Send signed form"]
+    : ["Request from candidate", "Candidate uploads filled form", "Upload signed form", "Send signed form"];
+  const readyToSend = current && (withApproval ? current.status === "approved" : current.status === "signed");
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-3">
+      <div className="lg:col-span-2 space-y-4">
+        <Card title="I983 Form" subtitle="Email the candidate a link to upload their filled Form I-983. Download it, get it signed, then upload the signed form and email it back.">
+          <ol className="flex flex-wrap gap-x-6 gap-y-2 text-xs mb-4">
+            {steps.map((label, i) => (
+              <li key={label} className={cx("flex items-center gap-1.5", i + 1 < step ? "text-emerald-700 dark:text-emerald-300" : i + 1 === step ? "font-semibold text-brand-800 dark:text-brand-200" : "text-slate-400")}>
+                {i + 1 < step ? <CheckCircle2 className="h-4 w-4" /> : <Circle className="h-4 w-4" />}
+                {label}
+              </li>
+            ))}
+          </ol>
+
+          {current && (
+            <div className="rounded-lg border border-slate-200 dark:border-white/10 p-3 mb-4 space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-[var(--series-1)]" />
+                <div className="flex-1 min-w-[12rem]">
+                  <div className="text-sm font-medium">Form I-983 · {current.label}</div>
+                  <div className="text-[11px] text-slate-500">
+                    Requested {fmtDateTime(current.requested_at)} by {current.requested_by_name || "—"}
+                    {current.sent_to && ` · ${current.sent_to}`}
+                  </div>
+                </div>
+                {current.revision_of && <Badge tone="blue">Revised</Badge>}
+                <Badge tone={i983Badge(current).tone}>{i983Badge(current).label}</Badge>
+              </div>
+              {current.correction_note && current.status === "requested" && (
+                <div className="rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs text-orange-900 dark:border-orange-400/30 dark:bg-orange-500/10 dark:text-orange-100">
+                  <div className="font-semibold">Sent back for corrections</div>
+                  <div className="mt-0.5 whitespace-pre-wrap">{current.correction_note}</div>
+                </div>
+              )}
+              {current.has_blank && fileRow(current, "blank", "attached to the request")}
+              {current.has_filled && fileRow(current, "filled", `uploaded ${fmtDateTime(current.submitted_at)}`)}
+              {current.candidate_note && current.has_filled && (
+                <div className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">
+                  Note from {c.full_name.split(" ")[0]}: “{current.candidate_note}”
+                </div>
+              )}
+              {current.has_signed && fileRow(current, "signed", `uploaded ${fmtDateTime(current.signed_at)} by ${current.signed_by_name || "—"}`)}
+              {withApproval && current.approver_name && ["pending_approval", "on_hold", "approved", "rejected", "completed"].includes(current.status) && (
+                <div
+                  className={cx(
+                    "text-xs whitespace-pre-wrap",
+                    current.status === "rejected" ? "text-red-700 dark:text-red-300" : current.status === "on_hold" ? "text-amber-700 dark:text-amber-300" : "text-slate-600 dark:text-slate-300",
+                  )}
+                >
+                  {current.status === "pending_approval"
+                    ? `Sent to ${current.approver_name} (Payroll) for approval ${relTime(current.approval_submitted_at)}`
+                    : `${current.status === "rejected" ? "Rejected" : current.status === "on_hold" ? "Put on hold" : "Approved"} by ${current.approver_name} ${relTime(current.decided_at)}`}
+                  {current.decision_note && ` — ${current.decision_note}`}
+                </div>
+              )}
+              {current.status === "completed" && (
+                <div className="text-xs text-emerald-700 dark:text-emerald-300">
+                  Signed form emailed to {current.sent_to} {relTime(current.completed_at)} by {current.completed_by_name || "—"}
+                  {current.candidate_response === "accepted" && current.responded_at && ` · accepted ${relTime(current.responded_at)}`}
+                </div>
+              )}
+              {changesAsked && (
+                <div className="rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs text-orange-900 dark:border-orange-400/30 dark:bg-orange-500/10 dark:text-orange-100">
+                  <div className="font-semibold">
+                    {c.full_name.split(" ")[0]} asked for changes · {fmtDateTime(current.responded_at)}
+                  </div>
+                  <div className="mt-0.5 whitespace-pre-wrap">“{current.response_note}”</div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {canEdit && current?.status === "requested" && (
+            <div className="flex flex-wrap items-center gap-2 mb-4">
+              <div className="text-sm text-slate-600 dark:text-slate-300 flex-1 min-w-[12rem]">Waiting for {c.full_name.split(" ")[0]} to upload the filled form.</div>
+              {current.candidate_url && (
+                <Button size="sm" icon={<ExternalLink className="h-3.5 w-3.5" />} onClick={copyLink}>
+                  Copy link
+                </Button>
+              )}
+              <Button size="sm" icon={<Mail className="h-3.5 w-3.5" />} loading={busy} disabled={!!emailBlocked} onClick={resend}>
+                Resend email
+              </Button>
+            </div>
+          )}
+
+          {canEdit && current?.status === "submitted" && (
+            <div className="space-y-3 mb-4">
+              <div className="rounded-lg bg-sky-50 dark:bg-sky-500/10 p-3 space-y-2">
+                <div className="text-sm font-medium">Download the filled form, get it signed, and upload the signed PDF</div>
+                <input key={fileKey} type="file" accept="application/pdf,.pdf" className={fileInputCls} onChange={(e) => setFile(e.target.files?.[0] || null)} />
+                <Button icon={<Upload className="h-4 w-4" />} disabled={!file} loading={busy} onClick={uploadSigned}>
+                  Upload signed form
+                </Button>
+              </div>
+              {!correcting ? (
+                <Button size="sm" variant="ghost" icon={<XCircle className="h-3.5 w-3.5" />} disabled={!!emailBlocked} onClick={() => setCorrecting(true)}>
+                  Send back for corrections
+                </Button>
+              ) : (
+                <div className="rounded-lg border border-orange-200 bg-orange-50/50 p-3 space-y-2 dark:border-orange-400/30 dark:bg-orange-500/5">
+                  <div className="text-sm font-medium">What needs to be corrected?</div>
+                  <textarea className="input" rows={3} value={correction} onChange={(e) => setCorrection(e.target.value)} placeholder="For example: section 5 is missing your training end date" />
+                  <div className="text-[11px] text-slate-500">The candidate gets an email with this note and a link to upload the corrected form.</div>
+                  <div className="flex justify-end gap-2">
+                    <Button variant="ghost" onClick={() => setCorrecting(false)}>
+                      Cancel
+                    </Button>
+                    <Button variant="warning" icon={<Send className="h-4 w-4" />} disabled={!correction.trim()} loading={busy} onClick={sendBack}>
+                      Send back
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {canEdit && changesAsked && (
+            <div className="rounded-lg bg-sky-50 dark:bg-sky-500/10 p-3 mb-4 space-y-2">
+              <div className="text-sm font-medium">Upload the revised signed form</div>
+              <div className="text-xs text-slate-600 dark:text-slate-300">It keeps the candidate's filled form. You can then send it straight to the candidate.</div>
+              <input key={fileKey} type="file" accept="application/pdf,.pdf" className={fileInputCls} onChange={(e) => setFile(e.target.files?.[0] || null)} />
+              <Button icon={<Upload className="h-4 w-4" />} disabled={!file} loading={busy} onClick={uploadSigned}>
+                Upload revised signed form
+              </Button>
+            </div>
+          )}
+
+          {canEdit && withApproval && current?.status === "signed" && (
+            <div className="rounded-lg bg-sky-50 dark:bg-sky-500/10 p-3 mb-4 space-y-2">
+              <div className="text-sm font-medium">Send the signed exit evaluation to Payroll for approval</div>
+              <div className="text-xs text-slate-600 dark:text-slate-300">The approver is emailed a review link. Payroll decides from your notes and doesn't see the PDF.</div>
+              <select className="input" value={approverId} onChange={(e) => setApproverId(e.target.value)}>
+                <option value="">Choose a Payroll team member…</option>
+                {approvers.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+              <textarea className="input" rows={2} placeholder="Notes for Payroll (optional): last working day, final pay…" value={approvalNotes} onChange={(e) => setApprovalNotes(e.target.value)} />
+              <Button variant="primary" icon={<Send className="h-4 w-4" />} disabled={!approverId} loading={busy} onClick={submitForApproval}>
+                Send for approval
+              </Button>
+            </div>
+          )}
+
+          {canEdit && withApproval && ["pending_approval", "on_hold"].includes(current?.status) && (
+            <div className="text-sm text-slate-600 dark:text-slate-300 mb-4">
+              {current.status === "on_hold" ? "Payroll has put this exit evaluation on hold." : `Waiting for ${current.approver_name || "Payroll"} to approve it.`} You can send it to the candidate once it's approved.
+            </div>
+          )}
+
+          {canEdit && current?.status === "rejected" && (
+            <div className="rounded-lg bg-red-50 dark:bg-red-500/10 p-3 mb-4 space-y-2">
+              <div className="text-sm font-medium">Payroll rejected it — upload a corrected signed form</div>
+              <input key={fileKey} type="file" accept="application/pdf,.pdf" className={fileInputCls} onChange={(e) => setFile(e.target.files?.[0] || null)} />
+              <Button icon={<Upload className="h-4 w-4" />} disabled={!file} loading={busy} onClick={uploadSigned}>
+                Upload corrected signed form
+              </Button>
+            </div>
+          )}
+
+          {canEdit && readyToSend && (
+            <div className="space-y-3 mb-4">
+              <div className="rounded-lg bg-emerald-50 dark:bg-emerald-500/10 p-3 space-y-2">
+                <div className="text-sm font-medium">{current.revision_of ? "Revised form — ready to send to the candidate" : "Signed — ready to send to the candidate"}</div>
+                {emailBlocked ? (
+                  <div className="text-xs text-red-700 dark:text-red-300">{emailBlocked}</div>
+                ) : (
+                  <>
+                    <div className="text-xs text-slate-600 dark:text-slate-300">
+                      The signed PDF will be emailed to <b>{c.email}</b> as an attachment.
+                    </div>
+                    <textarea className="input" rows={2} placeholder="Add a personal note to the email (optional)" value={message} onChange={(e) => setMessage(e.target.value)} />
+                    <Button variant="primary" icon={<Send className="h-4 w-4" />} loading={busy} onClick={sendSigned}>
+                      {current.revision_of ? "Send revised form to candidate" : "Send signed form to candidate"}
+                    </Button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Until it goes to Payroll or the candidate, the signed form can be swapped. */}
+          {canEdit && current?.status === "signed" && (
+            <div className="space-y-2 mb-4">
+              <div className="text-xs text-slate-500">Uploaded the wrong file? Replace the signed form:</div>
+              <input key={fileKey} type="file" accept="application/pdf,.pdf" className={fileInputCls} onChange={(e) => setFile(e.target.files?.[0] || null)} />
+              <Button size="sm" icon={<Upload className="h-3.5 w-3.5" />} disabled={!file} loading={busy} onClick={uploadSigned}>
+                Replace signed form
+              </Button>
+            </div>
+          )}
+
+          {canEdit && canRequest && (
+            <div className="space-y-2">
+              <div className="text-sm font-medium">{current ? "Request a new I-983" : "Request the I-983 from the candidate"}</div>
+              {emailBlocked ? (
+                <div className="text-xs text-red-700 dark:text-red-300">{emailBlocked}</div>
+              ) : (
+                <>
+                  <div className="text-xs text-slate-600 dark:text-slate-300">
+                    {c.full_name.split(" ")[0]} gets an email at <b>{c.email}</b> with a secure link to upload the filled form.
+                    {kind === "initial" ? " Attach the blank I-983; it goes with the email." : " No blank form is sent; the candidate fills in their part on their own I-983."}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <div className="flex-1 min-w-[14rem]">
+                      <Field label="Type">
+                        <select className="input" value={kind} onChange={(e) => setKind(e.target.value)}>
+                          {I983_KINDS.map((k) => (
+                            <option key={k.key} value={k.key}>
+                              {k.label}
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                    </div>
+                    {kind === "evaluation" && (
+                      <div className="w-44">
+                        <Field label="Evaluation">
+                          <select className="input" value={months} onChange={(e) => setMonths(e.target.value)}>
+                            <option value="">Choose…</option>
+                            <option value="6">6 months</option>
+                            <option value="12">12 months</option>
+                          </select>
+                        </Field>
+                      </div>
+                    )}
+                  </div>
+                  {kind === "exit" && <div className="text-[11px] text-slate-500">Once signed, an exit evaluation goes to Payroll for approval before it can be sent to the candidate.</div>}
+                  {kind === "initial" && (
+                    <Field label="Blank I-983 (PDF)">
+                      <input key={fileKey} type="file" accept="application/pdf,.pdf" className={fileInputCls} onChange={(e) => setFile(e.target.files?.[0] || null)} />
+                    </Field>
+                  )}
+                  <textarea className="input" rows={2} placeholder="Add a note to the email (optional)" value={message} onChange={(e) => setMessage(e.target.value)} />
+                  <Button variant="primary" icon={<Send className="h-4 w-4" />} loading={busy} disabled={(kind === "evaluation" && !months) || (kind === "initial" && !file)} onClick={request}>
+                    Email I-983 request
+                  </Button>
+                </>
+              )}
+            </div>
+          )}
+          {!canEdit && !current && <div className="text-sm text-slate-500">No I-983 yet. Onboarding requests it here.</div>}
+        </Card>
+      </div>
+
+      <Card title="History">
+        {history.length === 0 ? (
+          <div className="text-sm text-slate-500">No earlier I-983 forms.</div>
+        ) : (
+          <ul className="space-y-2">
+            {history.map((f) => (
+              <li key={f.id} className="text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="flex-1 truncate">
+                    {f.label} · {f.revision_of ? "revision" : "requested"} {fmtDate(f.revision_of ? f.signed_at : f.requested_at)}
+                  </span>
+                  <Badge tone={i983Badge(f).tone}>{i983Badge(f).label}</Badge>
+                </div>
+                {f.response_note && <div className="text-slate-500">“{f.response_note}”</div>}
+                <div className="flex flex-wrap justify-end gap-1">
+                  {f.has_filled && (
+                    <Button size="sm" variant="ghost" icon={<Eye className="h-3.5 w-3.5" />} onClick={() => view(f, "filled")}>
+                      Filled
+                    </Button>
+                  )}
+                  {f.has_signed && (
+                    <Button size="sm" variant="ghost" icon={<Eye className="h-3.5 w-3.5" />} onClick={() => view(f, "signed")}>
+                      Signed
+                    </Button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+
+      {viewing && (
+        <Modal
+          open
+          wide
+          onClose={closeViewer}
+          title={`I-983 · ${I983_FILE_LABEL[viewing.kind]} · ${fileName(viewing.f, viewing.kind)}`}
+          footer={
+            <>
+              <Button variant="ghost" onClick={closeViewer}>
+                Close
+              </Button>
+              <Button icon={<Download className="h-4 w-4" />} onClick={() => download(viewing.f, viewing.kind)}>
+                Download
+              </Button>
+            </>
+          }
+        >
+          <iframe title={fileName(viewing.f, viewing.kind)} src={viewing.url} className="h-[70vh] w-full rounded-lg border border-slate-200 dark:border-white/10" />
         </Modal>
       )}
     </div>

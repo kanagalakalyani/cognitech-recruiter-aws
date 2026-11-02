@@ -1,4 +1,4 @@
-"""Unauthenticated endpoints: document portal, e-consent, offer letter review, unsubscribe, digest one-click actions, email tracking.
+"""Unauthenticated endpoints: document portal, e-consent, offer letter review, Form I-983 upload, unsubscribe, digest one-click actions, email tracking.
 
 Every endpoint is authorised by an unguessable token (portal / consent) or an HMAC-signed token.
 """
@@ -254,6 +254,159 @@ def candidate_offer_respond(token: str, body: dict, request: Request, db: Sessio
         raise HTTPException(409 if o.candidate_response or not offers.is_latest(db, o) else 422, str(e))
     db.commit()
     return {"response": o.candidate_response}
+
+
+# ---------------------------------------------------------------------------
+# Form I-983 (link emailed to the candidate): download the blank form, upload the filled one
+# ---------------------------------------------------------------------------
+def _candidate_i983(db: Session, token: str):
+    from ..engine import i983
+
+    f = i983.from_token(db, token)
+    if f is None:
+        raise HTTPException(404, "This link is invalid or has expired")
+    return f
+
+
+@router.get("/public/i983/{token}")
+def candidate_i983(token: str, db: Session = Depends(get_db)):
+    from ..engine import i983
+
+    f = _candidate_i983(db, token)
+    c = db.get(Candidate, f.candidate_id)
+    return {
+        "first_name": c.full_name.split(" ")[0],
+        "kind": i983.kind_of(f),
+        "label": i983.label(f),
+        # The candidate only sees that we're finishing up while Payroll reviews an exit evaluation.
+        "status": "signed" if f.status in ("pending_approval", "on_hold", "approved", "rejected") else f.status,
+        "message": f.message,
+        "correction_note": f.correction_note if f.status == "requested" else "",
+        "has_blank": bool(f.blank_key),
+        "blank_filename": f.blank_filename,
+        "official_form_url": i983.OFFICIAL_FORM_URL,
+        "filled_filename": f.filled_filename,
+        "submitted_at": aware(f.submitted_at).isoformat() if f.submitted_at else None,
+        "has_signed": f.status == "completed",
+        "signed_filename": f.signed_filename if f.status == "completed" else None,
+        "completed_at": aware(f.completed_at).isoformat() if f.completed_at else None,
+        "revised": bool(f.revision_of),
+        "response": f.candidate_response,
+        "response_note": f.response_note or "",
+        "responded_at": aware(f.responded_at).isoformat() if f.responded_at else None,
+        "latest": i983.is_latest(db, f),
+        "max_file_mb": float(get_setting(db, "documents.max_file_mb")),
+    }
+
+
+@router.get("/public/i983/{token}/file/{kind}")
+def candidate_i983_file(token: str, kind: str, request: Request, download: bool = False, db: Session = Depends(get_db)):
+    from ..engine import i983
+
+    f = _candidate_i983(db, token)
+    # The candidate gets the blank form, their own upload, and the signed form once it has been sent to them.
+    if kind not in ("blank", "filled", "signed") or (kind == "signed" and f.status != "completed"):
+        raise HTTPException(404, "File not found")
+    found = i983.file_of(f, kind)
+    if found is None:
+        raise HTTPException(404, "File not found")
+    data, filename = found
+    audit(db, "i983.candidate_viewed", "candidate", f.candidate_id, None, {"i983_id": f.id, "kind": kind}, client_ip(request))
+    db.commit()
+    disposition = "attachment" if download else "inline"
+    return Response(data, media_type="application/pdf", headers={"Content-Disposition": f'{disposition}; filename="{filename}"'})
+
+
+@router.post("/public/i983/{token}")
+async def candidate_i983_upload(token: str, request: Request, file: UploadFile = File(...), note: str = Form(""), db: Session = Depends(get_db)):
+    from ..engine import i983
+
+    f = _candidate_i983(db, token)
+    try:
+        i983.submit_filled(db, f, file.filename or "i983.pdf", file.content_type or "", await file.read(), note, client_ip(request))
+    except i983.I983Error as e:
+        db.rollback()
+        raise HTTPException(409 if not i983.is_latest(db, f) or f.status not in ("requested", "submitted") else 422, str(e))
+    db.commit()
+    return {"status": f.status}
+
+
+def _i983_approval_or_page(db: Session, token: str):
+    from ..engine import i983
+
+    f = i983.from_approval_token(db, token)
+    if f is None:
+        return None, _page("Link not valid", "<p>This approval link is invalid or has expired. Open the candidate in the app instead.</p>")
+    return f, None
+
+
+@router.get("/public/i983-approval/{token}")
+def i983_approval_page(token: str, db: Session = Depends(get_db)):
+    # Like the offer letter, Payroll decides from the details Onboarding provides; the PDF is not shown here.
+    f, err = _i983_approval_or_page(db, token)
+    if err:
+        return err
+    esc = html_lib.escape
+    c = f.candidate
+    submitter = db.get(User, f.approval_submitted_by) if f.approval_submitted_by else None
+    info = (
+        f"<p><b>Exit evaluation (Form I-983)</b><br><b>Candidate:</b> {esc(c.full_name)}<br><b>Submitted by:</b> {esc(submitter.name if submitter else '-')}</p>"
+        + (f"<p><b>Notes from Onboarding:</b><br>{esc(f.approval_notes).replace(chr(10), '<br>')}</p>" if f.approval_notes else "")
+    )
+    if f.status not in ("pending_approval", "on_hold"):
+        when = to_local(aware(f.decided_at)).strftime("%b %d, %Y %I:%M %p") if f.decided_at else ""
+        state = "sent to the candidate" if f.status == "completed" else f.status.replace("_", " ")
+        return _page("Exit evaluation " + state, info + f"<p>This exit evaluation has already been <b>{esc(state)}</b> {esc(when)}.</p>")
+    if f.status == "on_hold":
+        info += f"<p style='background:#ffedd5;color:#9a3412;padding:8px 12px;border-radius:8px'>You put this exit evaluation on hold: {esc(f.decision_note or '')}</p>"
+    btn = "border-radius:8px;padding:10px 16px;font-size:14px;cursor:pointer"
+    form = (
+        "<form method=post style='margin-top:16px'>"
+        "<label style='display:flex;gap:8px;align-items:flex-start;font-size:14px'><input type=checkbox name=confirm value=1 required style='margin-top:3px'>"
+        "<span>I confirm my approval for this exit evaluation to be sent to the candidate.</span></label>"
+        "<textarea name=note rows=3 placeholder='Note (required to reject or hold)' style='width:100%;margin-top:12px;box-sizing:border-box;padding:8px;border:1px solid #d1d5db;border-radius:8px'></textarea>"
+        "<div style='display:flex;gap:8px;margin-top:12px'>"
+        f"<button name=decision value=approve style='background:#059669;color:#fff;border:0;{btn}'>Approve</button>"
+        + ("" if f.status == "on_hold" else f"<button name=decision value=hold formnovalidate style='background:#f97316;color:#fff;border:0;{btn}'>Hold</button>")
+        + f"<button name=decision value=reject formnovalidate style='background:#dc2626;color:#fff;border:0;{btn}'>Reject</button>"
+        "</div></form>"
+    )
+    return _page("Exit evaluation approval", info + form)
+
+
+@router.post("/public/i983-approval/{token}")
+def i983_approval_submit(token: str, decision: str = Form(...), note: str = Form(""), confirm: str = Form(""), db: Session = Depends(get_db)):
+    from ..engine import i983
+
+    f, err = _i983_approval_or_page(db, token)
+    if err:
+        return err
+    if decision == "approve" and not confirm:
+        return _page("Please confirm", "<p>Tick the confirmation box to approve. <a href=''>Go back</a></p>")
+    try:
+        i983.decide(db, f, decision, note, None, via="email")
+    except i983.I983Error as e:
+        return _page("Not recorded", f"<p>{html_lib.escape(str(e))}. <a href=''>Go back</a></p>")
+    db.commit()
+    name = html_lib.escape(f.candidate.full_name)
+    if decision == "approve":
+        return _page("Exit evaluation approved", f"<p>Thanks. The exit evaluation for {name} is approved, and Onboarding has been notified.</p>")
+    if decision == "hold":
+        return _page("Exit evaluation on hold", "<p>Onboarding has been notified with your note. You can approve or reject it later from this link or in the app.</p>")
+    return _page("Exit evaluation rejected", "<p>Onboarding has been notified with your note so they can upload a corrected version.</p>")
+
+
+@router.post("/public/i983/{token}/respond")
+def candidate_i983_respond(token: str, body: dict, request: Request, db: Session = Depends(get_db)):
+    from ..engine import i983
+
+    f = _candidate_i983(db, token)
+    try:
+        i983.respond(db, f, str(body.get("action") or ""), str(body.get("note") or ""), client_ip(request))
+    except i983.I983Error as e:
+        raise HTTPException(409 if f.candidate_response or not i983.is_latest(db, f) else 422, str(e))
+    db.commit()
+    return {"response": f.candidate_response}
 
 
 # ---------------------------------------------------------------------------
