@@ -1,7 +1,7 @@
 """Seed the database.
 
     python -m app.seed.run            # reference data + sample data
-    python -m app.seed.run --no-sample
+    python -m app.seed.run --no-sample  # what the app runs on start: live users and reference data only
     python -m app.seed.run --reset    # drop and recreate all tables first (dev only)
 """
 from __future__ import annotations
@@ -43,10 +43,9 @@ def run(sample: bool = True, reset: bool = False) -> dict:
     create_all()
     db = SessionLocal()
     try:
-        from .sample_data import DEMO_USERS, seed_sample, seed_users
+        from .sample_data import seed_sample, seed_users
 
-        seed_users(db)  # the live users, active
-        seed_users(db, DEMO_USERS, active=False)  # the original demo users, kept but inactive
+        seed_users(db)  # the live users
         seed_reference(db)
         out = {"reference": True}
         from ..models import Candidate

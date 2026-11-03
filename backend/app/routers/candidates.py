@@ -257,7 +257,7 @@ def get_360(cid: int, request: Request, db: Session = Depends(get_db), u: User =
             "portal_url": documents.portal_url(req) if req and u.role not in CHECKLIST_ONLY_ROLES else None,
             # Typed answers (date of birth, address, …) follow the same rule as opening the files.
             "items": [
-                {**row(i, exclude={"storage_key"} if can_open_documents(u, c) else {"storage_key", "field_values"}), **documents.spec_for(i).to_dict()}
+                {**row(i, exclude={"storage_key"} if can_open_documents(u, c) else {"storage_key", "field_values"}), **documents.spec_for(i).to_dict(), **_ssn_values(i, c, u)}
                 for i in (req.items if req else [])
             ],
             "folder": row(folder) if folder and u.role not in CHECKLIST_ONLY_ROLES else None,
@@ -686,6 +686,24 @@ CHECKLIST_ONLY_ROLES = ("recruiter", "payroll")  # see the checklist only: no se
 
 def can_open_documents(u: User, c: Candidate) -> bool:
     return u.role in DOCUMENT_REVIEWERS or u.role == "admin"
+
+
+def _ssn_values(i: DocumentItem, c: Candidate, u: User) -> dict:
+    """The checklist always shows the SSN on file masked; Onboarding reveals it with GET /{cid}/ssn."""
+    if i.doc_type != documents.SSN_KEY or not i.field_values or not can_open_documents(u, c):
+        return {}
+    return {"field_values": {**i.field_values, documents.SSN_KEY: profile.mask_ssn(profile.ssn_of(c))}}
+
+
+@router.get("/{cid}/ssn")
+def reveal_ssn(cid: int, request: Request, db: Session = Depends(get_db), u: User = Depends(require_roles("onboarding"))):
+    c = get_candidate_for(db, u, cid)
+    ssn = profile.ssn_of(c)
+    if not ssn:
+        raise HTTPException(404, "No SSN on file")
+    audit(db, "candidate.ssn_revealed", "candidate", cid, u.id, {}, client_ip(request))
+    db.commit()
+    return {"ssn": ssn}
 
 
 @router.post("/{cid}/documents/request")

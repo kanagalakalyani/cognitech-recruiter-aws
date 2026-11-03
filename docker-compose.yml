@@ -1,4 +1,7 @@
-# Local stack: Postgres, API, worker/scheduler, web (nginx), Mailhog (view outgoing mail at http://localhost:8025)
+# Local stack: Postgres, API, worker/scheduler, web (nginx).
+# Mail goes out through Office 365; SMTP_USER / SMTP_PASSWORD / SMTP_TLS come from .env.
+# To catch mail locally instead, uncomment the mailhog service and the mailhog SMTP lines below
+# (view it at http://localhost:8025).
 services:
   db:
     image: postgres:16-alpine
@@ -13,9 +16,9 @@ services:
       interval: 5s
       retries: 10
 
-  mailhog:
-    image: mailhog/mailhog:v1.0.1
-    ports: ["1025:1025", "8025:8025"]
+  # mailhog:
+  #   image: mailhog/mailhog:v1.0.1
+  #   ports: ["1025:1025", "8025:8025"]
 
   api:
     build: ./backend
@@ -24,12 +27,14 @@ services:
       DATABASE_URL: postgresql+psycopg2://cognitech:cognitech@db:5432/cognitech
       EMBEDDED_WORKER: "false"
       MAIL_BACKEND: smtp
-      SMTP_HOST: mailhog
-      SMTP_PORT: "1025"
+      SMTP_HOST: smtp.office365.com
+      SMTP_PORT: "587"
+      # SMTP_HOST: mailhog
+      # SMTP_PORT: "1025"
       STORAGE_PATH: /data/storage
     volumes: [docstore:/data/storage]
     depends_on: { db: { condition: service_healthy } }
-    command: sh -c "python -m app.seed.run && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    command: sh -c "python -m app.seed.run --no-sample && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     ports: ["8000:8000"]
 
   worker:
@@ -38,8 +43,10 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg2://cognitech:cognitech@db:5432/cognitech
       MAIL_BACKEND: smtp
-      SMTP_HOST: mailhog
-      SMTP_PORT: "1025"
+      SMTP_HOST: smtp.office365.com
+      SMTP_PORT: "587"
+      # SMTP_HOST: mailhog
+      # SMTP_PORT: "1025"
       STORAGE_PATH: /data/storage
     volumes: [docstore:/data/storage]
     depends_on: [api]

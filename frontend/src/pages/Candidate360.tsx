@@ -33,7 +33,7 @@ import { DraftCard } from "../components/DraftCard";
 import { Avatar, Badge, Button, Card, cx, Empty, ErrorBox, Field, Loading, Modal, ScoreBadge, StageBadge, Tabs, useToast } from "../components/ui";
 import { api, errMsg, getToken, patch, post, put } from "../lib/api";
 import { isStaff, useAuth } from "../lib/auth";
-import { fmtDate, fmtDateTime, humanize, OUTCOMES, relTime, STAGE_LABELS, STAGE_ORDER, TEAM_LABELS, WORK_AUTHORIZATIONS } from "../lib/format";
+import { fmtDate, fmtDateTime, formatContactNumber, humanize, OUTCOMES, relTime, STAGE_LABELS, STAGE_ORDER, TEAM_LABELS, WORK_AUTHORIZATIONS } from "../lib/format";
 import { useApi } from "../lib/hooks";
 import { formatPhone } from "./Home";
 
@@ -2253,7 +2253,7 @@ function I983Full({ data, reload }: any) {
 }
 
 /** A checklist item's typed answers (DSO contact, address, passport dates, job duties, …). */
-function FieldValues({ fields, values }: { fields: { key: string; label: string; kind: string }[]; values: Record<string, string> }) {
+function FieldValues({ fields, values }: { fields: { key: string; label: string; kind: string; format?: string }[]; values: Record<string, string> }) {
   const shown = fields.filter((f) => values[f.key]);
   if (!shown.length) return null;
   return (
@@ -2274,6 +2274,8 @@ function FieldValues({ fields, values }: { fields: { key: string; label: string;
               </ol>
             ) : f.kind === "date" ? (
               fmtDate(`${values[f.key]}T12:00:00`, { month: "short", day: "numeric", year: "numeric" })
+            ) : f.format === "us_phone" ? (
+              formatContactNumber(values[f.key])
             ) : (
               values[f.key]
             )}
@@ -2285,6 +2287,41 @@ function FieldValues({ fields, values }: { fields: { key: string; label: string;
 }
 
 const CHECKLIST_ONLY_ROLES = ["recruiter", "payroll"];
+const SSN_REVEAL_ROLES = ["onboarding", "admin"];
+
+// The checklist shows the SSN masked; Onboarding can fetch the full number (each reveal is audit-logged).
+function RevealSsn({ cid }: { cid: number }) {
+  const [ssn, setSsn] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  async function reveal() {
+    setBusy(true);
+    try {
+      setSsn((await api<{ ssn: string }>(`/api/candidates/${cid}/ssn`)).ssn);
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="mt-1 flex items-center gap-2 text-xs">
+      {ssn ? (
+        <>
+          <span className="text-slate-500">Full SSN</span>
+          <span className="font-mono text-slate-800 dark:text-slate-100">{ssn}</span>
+          <button className="text-brand-700 hover:underline dark:text-brand-300" onClick={() => setSsn(null)}>
+            Hide
+          </button>
+        </>
+      ) : (
+        <button className="text-brand-700 hover:underline disabled:opacity-50 dark:text-brand-300" disabled={busy} onClick={reveal}>
+          {busy ? "Revealing…" : "Reveal SSN"}
+        </button>
+      )}
+    </div>
+  );
+}
 
 function Documents({ data, reload }: any) {
   const { user } = useAuth();
@@ -2295,6 +2332,7 @@ function Documents({ data, reload }: any) {
   // Onboarding, TA leads and admins view, download and verify documents; recruiters only see the checklist.
   const canVerify = !!user && ["onboarding", "ta_lead", "admin"].includes(user.role);
   const canOpen = canVerify;
+  const canRevealSsn = !!user && SSN_REVEAL_ROLES.includes(user.role);
   const [viewing, setViewing] = useState<{ item: any; url: string; type: string } | null>(null);
   const [rejecting, setRejecting] = useState<any>(null);
   const [rejectNote, setRejectNote] = useState("");
@@ -2442,6 +2480,7 @@ function Documents({ data, reload }: any) {
                 {i.validation?.errors?.length > 0 && i.status === "rejected" && <div className="text-[11px] text-red-700 dark:text-red-300">{i.validation.errors.join("; ")}</div>}
                 {i.review_note && <div className="text-[11px] text-red-700 dark:text-red-300">Review note: {i.review_note}</div>}
                 {i.field_values && <FieldValues fields={i.fields || []} values={i.field_values} />}
+                {i.doc_type === "ssn" && i.field_values?.ssn && canRevealSsn && <RevealSsn cid={data.candidate.id} />}
               </div>
               {i.filename && canOpen && (
                 <>

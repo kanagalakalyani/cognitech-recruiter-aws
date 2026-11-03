@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { useParams } from "react-router-dom";
 import { AlertTriangle, CheckCircle2, Circle, Clock, FileUp, Info, Loader2, Lock, ShieldCheck, Upload, XCircle } from "lucide-react";
 import { ApiError, api, errMsg } from "../lib/api";
-import { fmtDate } from "../lib/format";
+import { fmtDate, formatContactNumber } from "../lib/format";
 import { ProgressBar, cx } from "../components/ui";
 
-type FieldSpec = { key: string; label: string; kind: "text" | "email" | "tel" | "date" | "textarea" | "zip"; required: boolean; cols: number; placeholder: string };
+type FieldSpec = { key: string; label: string; kind: "text" | "email" | "tel" | "date" | "textarea" | "zip"; required: boolean; cols: number; placeholder: string; format?: string };
 type Item = {
   id: number;
   label: string;
@@ -203,6 +203,13 @@ function dutyPoints(text: string) {
     .filter(Boolean);
 }
 
+/** 123456789 -> 123-45-6789 as the candidate types. A masked value already on file (•••-••-1234) is left alone. */
+function formatSsn(v: string) {
+  if (v.includes("•")) return v;
+  const d = v.replace(/\D/g, "").slice(0, 9);
+  return d.length > 5 ? `${d.slice(0, 3)}-${d.slice(3, 5)}-${d.slice(5)}` : d.length > 3 ? `${d.slice(0, 3)}-${d.slice(3)}` : d;
+}
+
 function FieldInput({ itemId, field, value, onChange }: { itemId: number; field: FieldSpec; value: string; onChange: (v: string) => void }) {
   const id = `f-${itemId}-${field.key}`;
   const today = new Date().toISOString().slice(0, 10);
@@ -226,6 +233,7 @@ function FieldInput({ itemId, field, value, onChange }: { itemId: number; field:
       </div>
     );
   }
+  const contact = field.format === "us_phone";
   const type = field.kind === "date" ? "date" : field.kind === "email" ? "email" : field.kind === "tel" ? "tel" : "text";
   const dateLimits = field.kind !== "date" ? {} : field.key === "date_of_birth" ? { max: today } : field.key === "expiry_date" ? { min: today } : {};
   return (
@@ -237,9 +245,10 @@ function FieldInput({ itemId, field, value, onChange }: { itemId: number; field:
         className="input"
         value={value}
         placeholder={field.placeholder}
-        inputMode={field.kind === "zip" ? "numeric" : undefined}
-        autoComplete={field.kind === "tel" ? "tel" : field.kind === "email" ? "email" : undefined}
-        onChange={(e) => onChange(e.target.value)}
+        inputMode={field.kind === "zip" || field.key === "ssn" || contact ? "numeric" : undefined}
+        maxLength={contact ? 12 : undefined}
+        autoComplete={field.kind === "tel" ? "tel" : field.kind === "email" ? "email" : field.key === "ssn" ? "off" : undefined}
+        onChange={(e) => onChange(field.key === "ssn" ? formatSsn(e.target.value) : contact ? formatContactNumber(e.target.value) : e.target.value)}
         {...dateLimits}
       />
     </div>
@@ -248,7 +257,10 @@ function FieldInput({ itemId, field, value, onChange }: { itemId: number; field:
 
 function ItemCard({ item, token, maxMb, onUploaded }: { item: Item; token: string; maxMb: number; onUploaded: () => Promise<void> }) {
   const [file, setFile] = useState<File | null>(null);
-  const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(item.fields.map((f) => [f.key, item.values?.[f.key] || ""])));
+  // Older Contact Numbers were saved without dashes; show them as 123-456-7890.
+  const [values, setValues] = useState<Record<string, string>>(() =>
+    Object.fromEntries(item.fields.map((f) => [f.key, f.format === "us_phone" ? formatContactNumber(item.values?.[f.key] || "") : item.values?.[f.key] || ""]))
+  );
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<UploadResult | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -264,6 +276,9 @@ function ItemCard({ item, token, maxMb, onUploaded }: { item: Item; token: strin
   const clientErrors: string[] = [];
   if (file && file.size > maxMb * 1024 * 1024) clientErrors.push(`This file is larger than ${maxMb} MB. Please upload a smaller copy.`);
   if (file && file.type && !item.file_types.some((t) => MIME[t]?.types.includes(file.type))) clientErrors.push(`Please choose a ${item.file_types.join(" or ")} file.`);
+  if (values.ssn && !values.ssn.includes("•") && values.ssn.replace(/\D/g, "").length !== 9) clientErrors.push("SSN number must have 9 digits.");
+  for (const f of item.fields)
+    if (f.format === "us_phone" && values[f.key] && values[f.key].replace(/\D/g, "").length !== 10) clientErrors.push("Contact Number must have 10 digits.");
   const needsFile = hasFile && !file && !item.filename;
   const missing = item.fields.filter((f) => f.required && !values[f.key]?.trim()).map((f) => f.label.toLowerCase());
 
