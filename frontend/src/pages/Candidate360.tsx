@@ -1404,7 +1404,8 @@ function OfferLetterFull({ data, reload }: any) {
   const letters: any[] = data.offer_letters || [];
   const approvers: any[] = (data.offer_approvers || []).filter((a: any) => a.id !== user?.id);
   const current = letters.find((o) => o.status !== "superseded");
-  const history = letters.filter((o) => o !== current);
+  // History lists every version, newest first; the current one is marked Latest.
+  const history = [...letters].sort((a, b) => String(b.uploaded_at || "").localeCompare(String(a.uploaded_at || "")));
   const canEdit = !!user && ["onboarding", "admin"].includes(user.role);
   const canOpen = !!user && ["onboarding", "ta_lead", "admin"].includes(user.role);
   // The candidate asked for changes to the letter they were sent; Onboarding sends a revision without Payroll.
@@ -1615,13 +1616,14 @@ function OfferLetterFull({ data, reload }: any) {
 
       <Card title="History">
         {history.length === 0 ? (
-          <div className="text-sm text-slate-500">No earlier versions.</div>
+          <div className="text-sm text-slate-500">No offer letters yet.</div>
         ) : (
           <ul className="space-y-2">
             {history.map((o) => (
               <li key={o.id} className="text-xs">
                 <div className="flex items-center gap-2">
                   <span className="flex-1 truncate">{o.filename}</span>
+                  {o === current && <Badge tone="brand">Latest</Badge>}
                   <Badge tone={offerBadge(o).tone}>{offerBadge(o).label}</Badge>
                 </div>
                 <div className="flex items-start gap-2">
@@ -1804,7 +1806,7 @@ function I983Full({ data, reload }: any) {
   const forms: any[] = data.i983_forms || [];
   const approvers: any[] = (data.offer_approvers || []).filter((a: any) => a.id !== user?.id);
   const current = forms[0];
-  const history = forms.slice(1);
+  const history = forms; // every form, newest first; the current one is marked Latest
   const canEdit = !!user && ["onboarding", "immigration", "admin"].includes(user.role);
   // The candidate asked for changes to the signed form they were sent; Onboarding uploads a revised signed form.
   const changesAsked = current?.status === "completed" && current.candidate_response === "changes_requested";
@@ -2198,7 +2200,7 @@ function I983Full({ data, reload }: any) {
 
       <Card title="History">
         {history.length === 0 ? (
-          <div className="text-sm text-slate-500">No earlier I-983 forms.</div>
+          <div className="text-sm text-slate-500">No I-983 forms yet.</div>
         ) : (
           <ul className="space-y-2">
             {history.map((f) => (
@@ -2207,6 +2209,7 @@ function I983Full({ data, reload }: any) {
                   <span className="flex-1 truncate">
                     {f.label} · {f.revision_of ? "revision" : "requested"} {fmtDate(f.revision_of ? f.signed_at : f.requested_at)}
                   </span>
+                  {f === current && <Badge tone="brand">Latest</Badge>}
                   <Badge tone={i983Badge(f).tone}>{i983Badge(f).label}</Badge>
                 </div>
                 {f.response_note && <div className="text-slate-500">“{f.response_note}”</div>}
