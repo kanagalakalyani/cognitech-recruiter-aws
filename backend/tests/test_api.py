@@ -102,6 +102,19 @@ def test_call_logging_updates_fields_and_stage(client, auth, db, make_candidate)
     assert c.stage == "interested" and c.last_contact_at is not None
 
 
+def test_call_form_numbers_arrive_as_text(client, auth, db, make_candidate, make_requirement):
+    make_requirement(min_years=3)
+    c = make_candidate()
+    db.commit()
+    r = client.post(f"/api/candidates/{c.id}/calls", headers=auth(), json={"outcome": "connected", "fields": {"years_experience": "5", "grad_year": "2021"}})
+    assert r.status_code == 200, r.text
+    db.expire_all()
+    c = db.get(Candidate, c.id)
+    assert c.years_experience == 5.0 and c.grad_year == 2021
+    r = client.post(f"/api/candidates/{c.id}/calls", headers=auth(), json={"outcome": "connected", "fields": {"years_experience": "five"}})
+    assert r.status_code == 422 and "years_experience" in r.json()["detail"]
+
+
 def test_summarize_call_prefills(client, auth, db, make_candidate):
     c = make_candidate()
     db.commit()

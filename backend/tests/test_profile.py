@@ -106,6 +106,43 @@ def test_portal_answers_fill_the_profile(db, make_candidate):
     assert c.job_role == "Data Engineer" and c.address["city"] == "Dallas" and c.phone == "5550100199"
 
 
+def test_ssn_card_takes_the_ssn_number(client, auth, db, make_candidate):
+    from app.engine import documents
+
+    c = make_candidate(stage="process_explained")
+    grant_consent(db, c)
+    req = documents.create_request(db, c)
+    item = next(i for i in req.items if i.doc_type == "ssn")
+    assert "9 digits" in fill_item(db, item, ssn="12345")["errors"][0]
+    assert fill_item(db, item, ssn="123 45 6789")["ok"]
+    # Encrypted on the profile; the item only keeps the last 4 digits.
+    assert c.ssn_encrypted and "6789" not in c.ssn_encrypted
+    assert item.field_values == {"ssn": "•••-••-6789"}
+    # Resubmitting the masked value from the portal keeps the SSN on file.
+    assert documents.submit_item(db, item, {"ssn": "•••-••-6789"})["ok"]
+    db.commit()
+    docs = client.get(f"/api/candidates/{c.id}", headers=auth("ta_lead")).json()["documents"]["items"]
+    assert next(i for i in docs if i["doc_type"] == "ssn")["field_values"] == {"ssn": "•••-••-6789"}
+    # Only Onboarding and admins reveal the full number, and each reveal is audit-logged.
+    for role in ("ta_lead", "recruiter", "payroll"):
+        assert client.get(f"/api/candidates/{c.id}/ssn", headers=auth(role)).status_code == 403, role
+    assert client.get(f"/api/candidates/{c.id}/ssn", headers=auth("admin")).json() == {"ssn": "123-45-6789"}
+    assert db.query(AuditLog).filter_by(action="candidate.ssn_revealed", entity_id=str(c.id)).count() == 1
+
+
+def test_contact_number_takes_ten_digits(db, make_candidate):
+    from app.engine import documents
+
+    c = make_candidate(stage="process_explained", phone=None)
+    grant_consent(db, c)
+    req = documents.create_request(db, c)
+    item = next(i for i in req.items if i.doc_type == "contact_number")
+    for bad in ("555-010-019", "1-555-010-0199"):
+        assert fill_item(db, item, phone=bad)["errors"] == ["Contact Number must have 10 digits"], bad
+    assert fill_item(db, item, phone="(555) 010 0199")["ok"]
+    assert item.field_values == {"phone": "555-010-0199"} and c.phone == "5550100199"
+
+
 def test_backfill_fills_only_blank_profile_fields(db, make_candidate):
     from app.engine import documents
     from app.engine.profile import backfill_profiles
@@ -147,21 +184,19 @@ def test_backfill_sets_start_date_from_sent_offer_letter(db, make_candidate, use
     assert c.employment_start_date == date(2026, 2, 3) and kept.employment_start_date == date(2026, 1, 5)
 
 
-def test_app_seeds_live_users_active_and_demo_users_inactive(db):
+def test_app_seeds_only_the_live_users(db):
     from app.models import User
-    from app.seed.sample_data import DEMO_USERS, USERS, seed_users
+    from app.seed.sample_data import USERS, seed_users
 
-    # A fresh database, as the app seeds it: live users active, demo users inactive.
+    # A fresh database, as the app seeds it: just the five live users, active.
     for u in db.query(User).all():
         db.delete(u)
     db.flush()
     seed_users(db)
-    seed_users(db, DEMO_USERS, active=False)
-    active = {u.email for u in db.query(User).filter_by(is_active=True)}
-    assert active == {e for _, e, _ in USERS}
-    assert db.query(User).filter_by(is_active=False).count() == len(DEMO_USERS)
+    assert {(u.name, u.email, u.role) for u in db.query(User).filter_by(is_active=True)} == set(USERS)
+    assert db.query(User).count() == len(USERS)
     # An admin's later change is kept on the next start.
-    priya = db.query(User).filter_by(email="priya.raman@cognitech.example").one()
-    priya.is_active = True
-    seed_users(db, DEMO_USERS, active=False)
-    assert priya.is_active
+    varun = db.query(User).filter_by(email="kanagalakalyani@cognitek.io").one()
+    varun.is_active = False
+    seed_users(db)
+    assert not varun.is_active

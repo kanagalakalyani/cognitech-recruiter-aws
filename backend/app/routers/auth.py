@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -64,9 +66,30 @@ class UserIn(BaseModel):
     digest_prefs: dict | None = None
 
 
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _clean_identity(db: Session, changes: dict, uid: int | None = None) -> None:
+    """Trim and check a user's name and email; the email is unique and is what they sign in with."""
+    if "name" in changes:
+        changes["name"] = changes["name"].strip()
+        if not changes["name"]:
+            raise HTTPException(422, "Name can't be empty")
+        if len(changes["name"]) > 120:
+            raise HTTPException(422, "Name is too long")
+    if "email" in changes:
+        changes["email"] = changes["email"].strip().lower()
+        if not EMAIL_RE.match(changes["email"]) or len(changes["email"]) > 200:
+            raise HTTPException(422, "Enter a valid email address")
+        if db.query(User).filter(User.email == changes["email"], User.id != uid).first():
+            raise HTTPException(409, "Another user already has that email")
+
+
 @router.post("/users")
 def create_user(body: UserIn, db: Session = Depends(get_db), u: User = Depends(require_roles("admin"))):
-    nu = User(name=body.name, email=(body.email or "").lower(), role=body.role or "recruiter")
+    data = {"name": body.name or "", "email": body.email or ""}
+    _clean_identity(db, data)
+    nu = User(name=data["name"], email=data["email"], role=body.role or "recruiter")
     db.add(nu)
     db.flush()
     audit(db, "user.created", "user", nu.id, u.id, {"role": nu.role})
@@ -82,8 +105,10 @@ def update_user(uid: int, body: UserIn, db: Session = Depends(get_db), u: User =
     changes = body.model_dump(exclude_none=True)
     if uid != u.id and u.role != "admin":
         raise HTTPException(403)
+    # Only admins change names, emails, roles and access; everyone else only their own digest.
     if u.role != "admin":
         changes = {k: v for k, v in changes.items() if k in ("digest_enabled", "digest_prefs")}
+    _clean_identity(db, changes, uid)
     for k, v in changes.items():
         setattr(target, k, v)
     audit(db, "user.updated", "user", uid, u.id, changes)

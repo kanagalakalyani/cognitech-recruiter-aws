@@ -32,6 +32,8 @@ FILE_TYPE_NAMES = {"pdf": "PDF", "jpg": "JPEG", "png": "PNG", "docx": "DOCX"}
 
 # A typed field under this key is also stored in DocumentItem.expiry_date and checked for expiry.
 EXPIRY_KEY = "expiry_date"
+SSN_KEY = "ssn"
+US_PHONE = "us_phone"  # Field.format: exactly 10 digits, stored as 123-456-7890
 JOB_DUTIES_MIN, JOB_DUTIES_MAX = 6, 7
 
 
@@ -43,6 +45,7 @@ class Field:
     required: bool = True
     cols: int = 6  # width on the portal's 6-column grid
     placeholder: str = ""
+    format: str = ""
 
 
 @dataclass(frozen=True)
@@ -61,7 +64,7 @@ class DocSpec:
     def to_dict(self) -> dict:
         return {
             "file_types": [FILE_TYPE_NAMES[t] for t in self.file_types],
-            "fields": [{"key": f.key, "label": f.label, "kind": f.kind, "required": f.required, "cols": f.cols, "placeholder": f.placeholder} for f in self.fields],
+            "fields": [{"key": f.key, "label": f.label, "kind": f.kind, "required": f.required, "cols": f.cols, "placeholder": f.placeholder, "format": f.format} for f in self.fields],
             "hint": self.hint,
         }
 
@@ -85,7 +88,13 @@ DOC_SPECS: dict[str, DocSpec] = {
     ),
     "masters_degree": DocSpec("Master's degree certificate", "07_Education", PDF_OR_JPEG),
     "masters_transcripts": DocSpec("Master's degree transcripts", "07_Education", PDF_OR_JPEG),
-    "ssn": DocSpec("SSN card (soft copy)", "02_Identity", PDF_OR_JPEG),
+    "ssn": DocSpec(
+        "SSN card (soft copy)",
+        "02_Identity",
+        PDF_OR_JPEG,
+        # Saved encrypted on the profile; the item itself only keeps the last 4 digits.
+        fields=(Field(SSN_KEY, "SSN number", cols=3, placeholder="123-45-6789"),),
+    ),
     "visa_stamp": DocSpec("Visa stamp in your passport", "03_Work_Authorization", PDF_OR_JPEG),
     "entry_exit_stamp": DocSpec(
         "Entry/exit stamp in your passport",
@@ -107,7 +116,7 @@ DOC_SPECS: dict[str, DocSpec] = {
         PDF_OR_JPEG,
         fields=(Field(EXPIRY_KEY, "Expiry date", "date"), Field("date_of_birth", "Date of birth", "date")),
     ),
-    "contact_number": DocSpec("Contact number", "06_Correspondence", fields=(Field("phone", "Phone number", "tel", cols=3),)),
+    "contact_number": DocSpec("Contact number", "06_Correspondence", fields=(Field("phone", "Contact Number", "tel", cols=3, placeholder="123-456-7890", format=US_PHONE),)),
     "current_address": DocSpec(
         "Current address",
         "06_Correspondence",
@@ -282,7 +291,13 @@ def _validate_fields(db: Session, spec: DocSpec, raw: dict, errors: list[str], w
             if f.required:
                 errors.append("Please enter the document's expiry date" if f.key == EXPIRY_KEY else f"Please enter the {f.label.lower()}")
             continue
-        if f.kind == "email" and not EMAIL_RE.match(v):
+        if f.format == US_PHONE:
+            digits = re.sub(r"\D", "", v)
+            if len(digits) != 10:
+                errors.append(f"{f.label} must have 10 digits")
+            else:
+                values[f.key] = f"{digits[:3]}-{digits[3:6]}-{digits[6:]}"
+        elif f.kind == "email" and not EMAIL_RE.match(v):
             errors.append(f"{f.label} doesn't look like an email address")
         elif f.kind == "tel" and not 10 <= len(re.sub(r"\D", "", v)) <= 15:
             errors.append(f"{f.label} should have 10 to 15 digits")
@@ -293,6 +308,13 @@ def _validate_fields(db: Session, spec: DocSpec, raw: dict, errors: list[str], w
                 dates[f.key] = date.fromisoformat(v)
             except ValueError:
                 errors.append(f"{f.label} must be a date (YYYY-MM-DD)")
+        elif f.key == SSN_KEY:
+            from .profile import ProfileError, normalize_ssn
+
+            try:
+                values[f.key] = normalize_ssn(v)
+            except ProfileError as e:
+                errors.append(str(e))
         elif f.key == "job_duties":
             n = len(duty_points(v))
             if n < JOB_DUTIES_MIN:
@@ -326,7 +348,13 @@ def validate_submission(db: Session, item: DocumentItem, fields: dict | None, co
             errors.append("Please choose a file to upload")
     elif size is not None:
         errors.append("No file is needed for this item")
-    values = _validate_fields(db, spec, fields or {}, errors, warnings)
+    fields = dict(fields or {})
+    # The portal shows the stored SSN masked; sending that back unchanged keeps the SSN on file.
+    if fields.get(SSN_KEY) and fields[SSN_KEY] == (item.field_values or {}).get(SSN_KEY):
+        from .profile import ssn_of
+
+        fields[SSN_KEY] = ssn_of(db.get(Candidate, item.candidate_id)) or ""
+    values = _validate_fields(db, spec, fields, errors, warnings)
     return {"ok": not errors, "errors": errors, "warnings": warnings}, values
 
 
@@ -349,10 +377,10 @@ def submit_item(
         item.content_type = content_type
         item.size_bytes = len(data)
     if spec_for(item).fields:
-        item.field_values = values
-        item.expiry_date = date.fromisoformat(values[EXPIRY_KEY]) if values.get(EXPIRY_KEY) else None
-        from .profile import sync_from_document
+        from .profile import mask_ssn, sync_from_document
 
+        item.field_values = {**values, SSN_KEY: mask_ssn(values[SSN_KEY])} if values.get(SSN_KEY) else values
+        item.expiry_date = date.fromisoformat(values[EXPIRY_KEY]) if values.get(EXPIRY_KEY) else None
         sync_from_document(db.get(Candidate, item.candidate_id), item.doc_type, values)
     item.status = "uploaded"
     item.uploaded_at = now()

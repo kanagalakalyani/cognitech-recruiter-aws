@@ -41,15 +41,15 @@ from ..util import body_hash, normalize_linkedin, now
 
 # Users seeded into the app: the same users as the live test server (recruiter-test.lanconic.com)
 USERS = [
-    ("Shravan", "shravan@dummy.com", "admin"),
-    ("Kalyani Kanagala", "kalyani@cognitek.example", "onboarding"),
-    ("Ravi Kiran", "ravi@cognitek.example", "payroll"),
-    ("Venkat Paramesh", "venky@cognitek.example", "onboarding"),
-    ("Varun Thota", "varun@cognitek.example", "recruiter"),
+    ("Shravan", "donotreply.technovatek@gmail.com", "admin"),
+    ("Ravi Kiran", "venky@cognitek.io", "payroll"),
+    ("Venky", "venky@technovatek.com", "onboarding"),
+    ("Kalyani", "kalyani@technovatek.com", "onboarding"),
+    ("Varun", "kanagalakalyani@cognitek.io", "recruiter"),
 ]
 
-# The original demo users: one per role (and three recruiters). The app seeds them inactive, so only the
-# live users can sign in; the test suite seeds them active.
+# The original demo users: one per role (and three recruiters). Only the test suite seeds them; the app
+# seeds just the live users above.
 DEMO_USERS = [
     ("Dana Whitfield", "dana.whitfield@cognitech.example", "ta_lead"),
     ("Priya Raman", "priya.raman@cognitech.example", "recruiter"),
@@ -152,6 +152,7 @@ def _sample_field(key: str, c: Candidate, t) -> str:
         "city": (c.location or "Dallas, TX").split(",")[0],
         "state": (c.location or "Dallas, TX").split(",")[-1].strip(),
         "zip": "75001",
+        "ssn": "123-45-6789",
     }.get(key, "")
 
 

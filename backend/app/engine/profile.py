@@ -35,8 +35,12 @@ def employment_status(c: Candidate) -> str:
     return "terminated" if c.employment_end_date else "active" if c.employment_start_date else "not_started"
 
 
-def _ssn(c: Candidate) -> str | None:
+def ssn_of(c: Candidate) -> str | None:
     return decrypt_text(c.ssn_encrypted) if c.ssn_encrypted else None
+
+
+def mask_ssn(ssn: str | None) -> str:
+    return f"•••-••-{ssn[-4:]}" if ssn else ""
 
 
 def profile(c: Candidate, u: User) -> dict:
@@ -47,7 +51,7 @@ def profile(c: Candidate, u: User) -> dict:
         "job_role": c.job_role or "",
         "pii_visible": can_see_pii(u),
     }
-    ssn = _ssn(c)
+    ssn = ssn_of(c)
     if can_see_pii(u):
         out |= {
             "ssn": ssn or "",
@@ -56,7 +60,7 @@ def profile(c: Candidate, u: User) -> dict:
             "address": c.address or {},
         }
     else:
-        out |= {"ssn": f"•••-••-{ssn[-4:]}" if ssn else "", "date_of_birth": None, "passport_expiry_date": None, "address": {}}
+        out |= {"ssn": mask_ssn(ssn), "date_of_birth": None, "passport_expiry_date": None, "address": {}}
     return out
 
 
@@ -123,7 +127,7 @@ def apply_update(c: Candidate, data: dict) -> list[str]:
         put("work_authorization", wa)
     if "ssn" in data:
         ssn = normalize_ssn(data["ssn"])
-        if ssn != _ssn(c):
+        if ssn != ssn_of(c):
             c.ssn_encrypted = encrypt_text(ssn) if ssn else None
             changed.append("ssn")
     if "university" in data:
@@ -180,6 +184,13 @@ def sync_from_document(c: Candidate, doc_type: str, values: dict, only_empty: bo
         put("job_role", values.get("job_title"))
     elif doc_type == "current_address":
         put("address", {k: values.get(k, "") for k in ADDRESS_KEYS})
+    elif doc_type == "ssn":
+        try:
+            ssn = normalize_ssn(values.get("ssn"))
+        except ProfileError:  # a masked copy kept on the item
+            ssn = None
+        if ssn and not (only_empty and c.ssn_encrypted):
+            c.ssn_encrypted = encrypt_text(ssn)
     elif doc_type == "contact_number" and not c.phone:
         put("phone", normalize_phone(values.get("phone")))
 

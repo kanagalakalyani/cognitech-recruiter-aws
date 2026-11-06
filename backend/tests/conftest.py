@@ -203,6 +203,7 @@ def fill_item(db, item, **overrides):
         "city": "Dallas",
         "state": "TX",
         "zip": "75001",
+        "ssn": "123-45-6789",
     }
     spec = documents.spec_for(item)
     values = {f.key: valid.get(f.key, "") for f in spec.fields} | overrides

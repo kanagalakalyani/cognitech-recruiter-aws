@@ -9,7 +9,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -31,9 +31,10 @@ from ..constants import (
     TEAMS,
     W2_C2C_TALKING_POINTS,
 )
+from ..config import get_settings
 from ..db import get_db
 from ..deps import client_ip, current_user, get_candidate_for, require_roles
-from ..engine import ai, compliance, dedupe, documents, followups, matching, offers, outreach, profile, stages, tickets
+from ..engine import ai, compliance, dedupe, documents, followups, i983, matching, offers, outreach, profile, stages, tickets
 from ..engine.events import emit
 from ..engine.intake import upsert_candidate
 from ..models import (
@@ -46,6 +47,7 @@ from ..models import (
     Draft,
     DuplicatePair,
     FollowUp,
+    I983Form,
     Interaction,
     Match,
     OfferLetter,
@@ -255,7 +257,7 @@ def get_360(cid: int, request: Request, db: Session = Depends(get_db), u: User =
             "portal_url": documents.portal_url(req) if req and u.role not in CHECKLIST_ONLY_ROLES else None,
             # Typed answers (date of birth, address, …) follow the same rule as opening the files.
             "items": [
-                {**row(i, exclude={"storage_key"} if can_open_documents(u, c) else {"storage_key", "field_values"}), **documents.spec_for(i).to_dict()}
+                {**row(i, exclude={"storage_key"} if can_open_documents(u, c) else {"storage_key", "field_values"}), **documents.spec_for(i).to_dict(), **_ssn_values(i, c, u)}
                 for i in (req.items if req else [])
             ],
             "folder": row(folder) if folder and u.role not in CHECKLIST_ONLY_ROLES else None,
@@ -266,6 +268,23 @@ def get_360(cid: int, request: Request, db: Session = Depends(get_db), u: User =
             for o in db.query(OfferLetter).filter_by(candidate_id=cid).order_by(OfferLetter.id.desc()).all()
         ],
         "offer_approvers": [{"id": a.id, "name": a.name, "role": a.role} for a in offers.approvers(db)],
+        "i983_forms": [
+            {
+                **row(f, exclude={"blank_key", "filled_key", "signed_key"}),
+                "has_blank": bool(f.blank_key),
+                "has_filled": bool(f.filled_key),
+                "has_signed": bool(f.signed_key),
+                "requested_by_name": users.get(f.requested_by),
+                "signed_by_name": users.get(f.signed_by),
+                "completed_by_name": users.get(f.completed_by),
+                "approver_name": users.get(f.approver_id),
+                "approval_submitted_by_name": users.get(f.approval_submitted_by),
+                "label": i983.label(f),
+                "needs_approval": i983.needs_approval(f),
+                "candidate_url": f"{get_settings().app_url}/i983/{i983.token(f)}" if f.status == "requested" and u.role in I983_FILE_ROLES else None,
+            }
+            for f in db.query(I983Form).filter_by(candidate_id=cid).order_by(I983Form.id.desc()).all()
+        ],
         "tickets": [row(t) for t in db.query(Ticket).filter_by(candidate_id=cid).order_by(Ticket.id.desc()).all()],
         "applications": [row(a) for a in db.query(Application).filter_by(candidate_id=cid).all()],
         "transitions": [row(t) for t in db.query(StageTransition).filter_by(candidate_id=cid).order_by(StageTransition.at).all()],
@@ -373,6 +392,11 @@ def log_call(cid: int, body: CallIn, db: Session = Depends(get_db), u: User = De
     c = get_candidate_for(db, u, cid)
     allowed = set(CandidateIn.model_fields) - {"resume_text", "owner_id"}
     updates = {k: v for k, v in (body.fields or {}).items() if k in allowed and v not in (None, "")}
+    # Form fields arrive as text; coerce them to the record's types (e.g. years of experience "5" -> 5.0).
+    try:
+        updates = CandidateIn(**updates).model_dump(include=set(updates))
+    except ValidationError as e:
+        raise HTTPException(422, "; ".join(f"{err['loc'][0]}: {err['msg']}" for err in e.errors()))
     if isinstance(updates.get("skills"), str):
         updates["skills"] = [s.strip() for s in updates["skills"].split(",") if s.strip()]
     for k, v in updates.items():
@@ -664,6 +688,24 @@ def can_open_documents(u: User, c: Candidate) -> bool:
     return u.role in DOCUMENT_REVIEWERS or u.role == "admin"
 
 
+def _ssn_values(i: DocumentItem, c: Candidate, u: User) -> dict:
+    """The checklist always shows the SSN on file masked; Onboarding reveals it with GET /{cid}/ssn."""
+    if i.doc_type != documents.SSN_KEY or not i.field_values or not can_open_documents(u, c):
+        return {}
+    return {"field_values": {**i.field_values, documents.SSN_KEY: profile.mask_ssn(profile.ssn_of(c))}}
+
+
+@router.get("/{cid}/ssn")
+def reveal_ssn(cid: int, request: Request, db: Session = Depends(get_db), u: User = Depends(require_roles("onboarding"))):
+    c = get_candidate_for(db, u, cid)
+    ssn = profile.ssn_of(c)
+    if not ssn:
+        raise HTTPException(404, "No SSN on file")
+    audit(db, "candidate.ssn_revealed", "candidate", cid, u.id, {}, client_ip(request))
+    db.commit()
+    return {"ssn": ssn}
+
+
 @router.post("/{cid}/documents/request")
 def request_docs(cid: int, db: Session = Depends(get_db), u: User = Depends(require_roles(*STAFF))):
     c = get_candidate_for(db, u, cid)
@@ -816,15 +858,163 @@ def send_offer_letter(cid: int, oid: int, body: OfferSendIn, db: Session = Depen
 
 
 @router.get("/{cid}/offer-letters/{oid}/download")
-def download_offer_letter(cid: int, oid: int, request: Request, db: Session = Depends(get_db), u: User = Depends(current_user)):
+def download_offer_letter(cid: int, oid: int, request: Request, view: bool = False, db: Session = Depends(get_db), u: User = Depends(current_user)):
     get_candidate_for(db, u, cid)
     o = _offer(db, cid, oid)
     # Payroll approves from the details Onboarding provides; the document itself stays with these roles.
     if u.role not in ("onboarding", "ta_lead", "admin"):
         raise HTTPException(403, "Only Onboarding, TA leads and admins can open offer letters")
-    audit(db, "offer.downloaded", "candidate", cid, u.id, {"offer_id": oid}, client_ip(request))
+    audit(db, "offer.viewed" if view else "offer.downloaded", "candidate", cid, u.id, {"offer_id": oid}, client_ip(request))
     db.commit()
-    return Response(get_storage().get(o.storage_key), media_type=o.content_type, headers={"Content-Disposition": f'inline; filename="{o.filename}"'})
+    disposition = "inline" if view else "attachment"
+    return Response(get_storage().get(o.storage_key), media_type=o.content_type, headers={"Content-Disposition": f'{disposition}; filename="{o.filename}"'})
+
+
+# ---------------------------------------------------------------------------
+# Form I-983: Onboarding requests it, the candidate uploads it filled, Onboarding sends back the signed form
+# ---------------------------------------------------------------------------
+I983_EDITORS = ("onboarding", "immigration")
+I983_FILE_ROLES = ("onboarding", "immigration", "ta_lead", "admin")
+
+
+def _i983(db: Session, cid: int, fid: int) -> I983Form:
+    f = db.get(I983Form, fid)
+    if f is None or f.candidate_id != cid:
+        raise HTTPException(404, "I-983 not found")
+    return f
+
+
+def _i983_out(f: I983Form) -> dict:
+    return row(f, exclude={"blank_key", "filled_key", "signed_key"})
+
+
+@router.post("/{cid}/i983")
+async def request_i983(
+    cid: int,
+    message: str = Form(""),
+    kind: str = Form("initial"),
+    eval_months: int | None = Form(None),
+    file: UploadFile | None = File(None),
+    db: Session = Depends(get_db),
+    u: User = Depends(require_roles(*I983_EDITORS)),
+):
+    c = get_candidate_for(db, u, cid)
+    blank = (file.filename or "i983.pdf", file.content_type or "", await file.read()) if file is not None and file.filename else None
+    try:
+        f = i983.request(db, c, u, message, blank, kind, eval_months)
+    except i983.I983Error as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    db.commit()
+    return _i983_out(f)
+
+
+@router.post("/{cid}/i983/{fid}/resend")
+def resend_i983(cid: int, fid: int, db: Session = Depends(get_db), u: User = Depends(require_roles(*I983_EDITORS))):
+    get_candidate_for(db, u, cid)
+    f = _i983(db, cid, fid)
+    try:
+        i983.resend(db, f, u)
+    except i983.I983Error as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    db.commit()
+    return _i983_out(f)
+
+
+class I983CorrectionsIn(BaseModel):
+    note: str
+
+
+@router.post("/{cid}/i983/{fid}/corrections")
+def i983_corrections(cid: int, fid: int, body: I983CorrectionsIn, db: Session = Depends(get_db), u: User = Depends(require_roles(*I983_EDITORS))):
+    get_candidate_for(db, u, cid)
+    f = _i983(db, cid, fid)
+    try:
+        i983.request_corrections(db, f, u, body.note)
+    except i983.I983Error as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    db.commit()
+    return _i983_out(f)
+
+
+@router.post("/{cid}/i983/{fid}/signed")
+async def upload_signed_i983(cid: int, fid: int, file: UploadFile = File(...), db: Session = Depends(get_db), u: User = Depends(require_roles(*I983_EDITORS))):
+    get_candidate_for(db, u, cid)
+    f = _i983(db, cid, fid)
+    try:
+        f = i983.upload_signed(db, f, u, file.filename or "i983_signed.pdf", file.content_type or "", await file.read())
+    except i983.I983Error as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    db.commit()
+    return _i983_out(f)
+
+
+class I983SendIn(BaseModel):
+    message: str = ""
+
+
+@router.post("/{cid}/i983/{fid}/send")
+def send_signed_i983(cid: int, fid: int, body: I983SendIn, db: Session = Depends(get_db), u: User = Depends(require_roles(*I983_EDITORS))):
+    get_candidate_for(db, u, cid)
+    f = _i983(db, cid, fid)
+    try:
+        i983.send_signed(db, f, u, body.message)
+    except i983.I983Error as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    db.commit()
+    return _i983_out(f)
+
+
+class I983SubmitIn(BaseModel):
+    approver_id: int
+    notes: str = ""
+
+
+@router.post("/{cid}/i983/{fid}/submit")
+def submit_i983_exit(cid: int, fid: int, body: I983SubmitIn, db: Session = Depends(get_db), u: User = Depends(require_roles(*I983_EDITORS))):
+    get_candidate_for(db, u, cid)
+    f = _i983(db, cid, fid)
+    try:
+        i983.submit_for_approval(db, f, u, body.approver_id, body.notes)
+    except i983.I983Error as e:
+        db.rollback()
+        raise HTTPException(422, str(e))
+    db.commit()
+    return _i983_out(f)
+
+
+@router.post("/{cid}/i983/{fid}/decision")
+def decide_i983_exit(cid: int, fid: int, body: OfferDecisionIn, db: Session = Depends(get_db), u: User = Depends(current_user)):
+    get_candidate_for(db, u, cid)
+    f = _i983(db, cid, fid)
+    if u.id != f.approver_id:
+        raise HTTPException(403, "Only the assigned Payroll approver can approve or reject this exit evaluation")
+    try:
+        i983.decide(db, f, body.decision, body.note, u, via="app")
+    except i983.I983Error as e:
+        raise HTTPException(422, str(e))
+    db.commit()
+    return _i983_out(f)
+
+
+@router.get("/{cid}/i983/{fid}/{kind}")
+def download_i983(cid: int, fid: int, kind: Literal["blank", "filled", "signed"], request: Request, view: bool = False, db: Session = Depends(get_db), u: User = Depends(current_user)):
+    get_candidate_for(db, u, cid)
+    f = _i983(db, cid, fid)
+    if u.role not in I983_FILE_ROLES:
+        raise HTTPException(403, "Only Onboarding, Immigration, TA leads and admins can open the I-983")
+    found = i983.file_of(f, kind)
+    if found is None:
+        raise HTTPException(404, "File not found")
+    data, filename = found
+    audit(db, "i983.viewed" if view else "i983.downloaded", "candidate", cid, u.id, {"i983_id": fid, "kind": kind}, client_ip(request))
+    db.commit()
+    disposition = "inline" if view else "attachment"
+    return Response(data, media_type="application/pdf", headers={"Content-Disposition": f'{disposition}; filename="{filename}"'})
 
 
 # ---------------------------------------------------------------------------
