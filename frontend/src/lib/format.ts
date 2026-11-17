@@ -77,4 +77,10 @@ export function initials(name?: string | null) {
 export const humanize = (s: string) => s.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
 
 // Keep in sync with WORK_AUTHORIZATIONS in backend/app/constants.py
+/** Contact Number as typed: digits only, at most 10, shown as 123, 123-456, 123-456-7890. */
+export function formatContactNumber(v: string) {
+  const d = (v || "").replace(/\D/g, "").slice(0, 10);
+  return d.length > 6 ? `${d.slice(0, 3)}-${d.slice(3, 6)}-${d.slice(6)}` : d.length > 3 ? `${d.slice(0, 3)}-${d.slice(3)}` : d;
+}
+
 export const WORK_AUTHORIZATIONS = ["CPT", "H-1B", "OPT", "STEM OPT", "US Citizen"];

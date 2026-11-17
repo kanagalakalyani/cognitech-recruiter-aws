@@ -665,7 +665,8 @@ class OfferLetter(Base):
     """An offer letter PDF uploaded by Onboarding and approved by a Payroll team member.
 
     Lifecycle: uploaded -> pending_approval -> approved | rejected; approved -> sent once it has been
-    emailed to the candidate. The letter is uploaded once; a new version is only accepted after a rejection.
+    emailed to the candidate. The letter is uploaded once; a new version is only accepted after a rejection,
+    or after the candidate asks for changes (a revision, which Onboarding sends without Payroll approval).
     (Letters from before that rule may be "superseded".)
     """
 
@@ -690,5 +691,72 @@ class OfferLetter(Base):
     sent_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     sent_to: Mapped[str | None] = mapped_column(String(320), nullable=True)
     email_id: Mapped[str | None] = mapped_column(ForeignKey("outbound_emails.id"), nullable=True)
+    # The candidate's answer from the link in the offer email: accepted / changes_requested.
+    candidate_response: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    candidate_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    responded_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    # A revised letter points at the sent letter the candidate asked to change; it goes out without Payroll approval.
+    revision_of: Mapped[int | None] = mapped_column(ForeignKey("offer_letters.id"), nullable=True)
+
+    candidate = relationship("Candidate")
+
+
+class I983Form(Base):
+    """A STEM OPT Form I-983 (Training Plan): the candidate fills it in, Onboarding gets it signed and sends it back.
+
+    Lifecycle: requested (Onboarding emailed the candidate a link) -> submitted (the candidate uploaded the
+    filled form) -> signed (Onboarding uploaded the employer-signed form) -> completed (the signed form was
+    emailed to the candidate). Onboarding can send a submitted form back for corrections (-> requested).
+    The candidate accepts the signed form or asks for changes; Onboarding then uploads a revised signed form,
+    which is a new row (revision_of) that starts as signed.
+    Three kinds: the initial training plan, a 6- or 12-month evaluation, and the exit evaluation. An exit
+    evaluation needs Payroll's approval once signed: signed -> pending_approval -> approved | on_hold | rejected
+    (Onboarding then uploads a corrected signed form). Only an approved exit evaluation can be sent.
+    """
+
+    __tablename__ = "i983_forms"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    candidate_id: Mapped[int] = mapped_column(ForeignKey("candidates.id"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="requested", index=True)  # requested/submitted/signed/completed
+    # The request email: an optional blank form Onboarding attached, and a note to the candidate.
+    blank_key: Mapped[str | None] = mapped_column(String(400), nullable=True)
+    blank_filename: Mapped[str | None] = mapped_column(String(250), nullable=True)
+    message: Mapped[str] = mapped_column(Text, default="")
+    requested_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    requested_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    request_email_id: Mapped[str | None] = mapped_column(ForeignKey("outbound_emails.id"), nullable=True)
+    sent_to: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    # Onboarding's reason for sending the filled form back to the candidate.
+    correction_note: Mapped[str] = mapped_column(Text, default="")
+    # The filled form the candidate uploaded from the link.
+    filled_key: Mapped[str | None] = mapped_column(String(400), nullable=True)
+    filled_filename: Mapped[str | None] = mapped_column(String(250), nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    candidate_note: Mapped[str] = mapped_column(Text, default="")
+    # The employer-signed form Onboarding uploaded, and when it was emailed to the candidate.
+    signed_key: Mapped[str | None] = mapped_column(String(400), nullable=True)
+    signed_filename: Mapped[str | None] = mapped_column(String(250), nullable=True)
+    signed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    signed_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    completed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    signed_email_id: Mapped[str | None] = mapped_column(ForeignKey("outbound_emails.id"), nullable=True)
+    # The candidate's answer to the signed form, from the link in that email: accepted / changes_requested.
+    candidate_response: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    response_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    responded_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    # A revised signed form points at the sent form the candidate asked to change.
+    revision_of: Mapped[int | None] = mapped_column(ForeignKey("i983_forms.id"), nullable=True)
+    # initial / evaluation (6 or 12 months, see eval_months) / exit. Older rows have none and are initial.
+    kind: Mapped[str | None] = mapped_column(String(20), nullable=True, default="initial")
+    eval_months: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Exit evaluations: a Payroll team member approves the signed form before it is sent to the candidate.
+    approval_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approver_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    approval_submitted_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    approval_submitted_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decided_via: Mapped[str | None] = mapped_column(String(20), nullable=True)  # app / email
 
     candidate = relationship("Candidate")

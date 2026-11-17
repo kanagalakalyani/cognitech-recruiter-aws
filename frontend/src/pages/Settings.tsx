@@ -825,6 +825,34 @@ function UsersTab() {
   }
   const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nu.email.trim());
 
+  // Edit a user's name and email (admins only; the Users tab is admin-only).
+  const [editing, setEditing] = useState<any | null>(null);
+  const [eu, setEu] = useState({ name: "", email: "" });
+  const [editErr, setEditErr] = useState<string | null>(null);
+  const [editBusy, setEditBusy] = useState(false);
+  function startEdit(u: any) {
+    setEditing(u);
+    setEu({ name: u.name, email: u.email });
+    setEditErr(null);
+  }
+  async function saveEdit() {
+    if (!editing) return;
+    setEditBusy(true);
+    setEditErr(null);
+    try {
+      const r = await patch<any>(`/api/users/${editing.id}`, { name: eu.name.trim(), email: eu.email.trim() });
+      setData((data || []).map((x) => (x.id === editing.id ? { ...x, ...r } : x)).sort((a, b) => a.name.localeCompare(b.name)));
+      toast("success", `${r.name} updated`);
+      setEditing(null);
+    } catch (e) {
+      setEditErr(errMsg(e));
+    } finally {
+      setEditBusy(false);
+    }
+  }
+  const editEmailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(eu.email.trim());
+  const editChanged = !!editing && (eu.name.trim() !== editing.name || eu.email.trim().toLowerCase() !== editing.email);
+
   if (loading && !data) return <Loading />;
   return (
     <div className="space-y-3">
@@ -848,6 +876,7 @@ function UsersTab() {
                 <th className="th">Role</th>
                 <th className="th">Digest</th>
                 <th className="th">Active</th>
+                <th className="th" />
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-white/5">
@@ -884,6 +913,11 @@ function UsersTab() {
                         onChange={(val) => update(u, { is_active: val }, val ? `${u.name} reactivated` : `${u.name} deactivated`)}
                         label={<span className="text-xs text-slate-500">{active ? "Active" : "Inactive"}</span>}
                       />
+                    </td>
+                    <td className="td text-right">
+                      <Button size="sm" variant="ghost" icon={<Pencil className="h-3.5 w-3.5" />} disabled={busyId === u.id} onClick={() => startEdit(u)}>
+                        Edit
+                      </Button>
                     </td>
                   </tr>
                 );
@@ -925,6 +959,32 @@ function UsersTab() {
             </select>
           </Field>
           <ErrorBox error={addErr} />
+        </div>
+      </Modal>
+
+      <Modal
+        open={!!editing}
+        onClose={() => setEditing(null)}
+        title={`Edit ${editing?.name || "user"}`}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setEditing(null)}>
+              Cancel
+            </Button>
+            <Button variant="primary" loading={editBusy} disabled={!eu.name.trim() || !editEmailOk || !editChanged} onClick={saveEdit}>
+              Save
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <Field label="Full name">
+            <input className="input" value={eu.name} onChange={(e) => setEu({ ...eu, name: e.target.value })} />
+          </Field>
+          <Field label="Work email" hint="They sign in with this email, so it must match their SSO identity.">
+            <input className="input" type="email" value={eu.email} onChange={(e) => setEu({ ...eu, email: e.target.value })} />
+          </Field>
+          <ErrorBox error={editErr} />
         </div>
       </Modal>
     </div>

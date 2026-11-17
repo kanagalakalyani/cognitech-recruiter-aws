@@ -6,6 +6,9 @@ Payroll decides from the details Onboarding provides; the PDF itself is only sho
 TA leads and admins.
 Once approved, Onboarding emails the letter to the candidate with the PDF attached. The letter is
 uploaded one time; a new version can only be uploaded after Payroll rejects it.
+The offer email links to a page where the candidate accepts the letter or asks for changes. After a
+change request Onboarding uploads a revised letter and sends it straight to the candidate (no second
+Payroll approval); admins and Payroll are notified that a revised letter went out.
 """
 from __future__ import annotations
 
@@ -25,6 +28,8 @@ from .tickets import create_ticket, resolve
 
 APPROVER_ROLES = ("payroll",)
 LINK_TTL_DAYS = 14
+CANDIDATE_LINK_TTL_DAYS = 30
+OPEN_STATUSES = ["uploaded", "pending_approval", "on_hold", "approved", "sent"]
 
 
 class OfferError(Exception):
@@ -43,10 +48,12 @@ def upload(db: Session, c: Candidate, user: User, filename: str, content_type: s
         raise OfferError(f"File is larger than {max_mb:g} MB")
     if len(data) < 200:
         raise OfferError("File looks empty or unreadable")
-    # One-time upload: a corrected version is only accepted after Payroll rejects the letter.
-    active = db.query(OfferLetter).filter(OfferLetter.candidate_id == c.id, OfferLetter.status.in_(["uploaded", "pending_approval", "on_hold", "approved", "sent"])).first()
-    if active is not None:
-        raise OfferError(f"An offer letter has already been uploaded ({active.status.replace('_', ' ')}); a new one can only be uploaded if Payroll rejects it")
+    # One-time upload: a corrected version is only accepted after Payroll rejects the letter,
+    # or after the candidate asks for changes to the letter they were sent (a revision).
+    active = [x for x in db.query(OfferLetter).filter(OfferLetter.candidate_id == c.id, OfferLetter.status.in_(OPEN_STATUSES)).all() if not changes_requested(x)]
+    if active:
+        raise OfferError(f"An offer letter has already been uploaded ({active[0].status.replace('_', ' ')}); a new one can only be uploaded if Payroll rejects it or the candidate asks for changes")
+    latest = latest_letter(db, c.id)
     folder = ensure_folder(db, c)
     key = f"{folder.path}/04_Offer/offer_letter_draft-{now():%Y%m%d%H%M%S}.pdf"
     get_storage().put(key, data)
@@ -59,13 +66,23 @@ def upload(db: Session, c: Candidate, user: User, filename: str, content_type: s
         notes=(notes or "").strip(),
         uploaded_by=user.id,
         uploaded_at=now(),
+        revision_of=latest.id if latest is not None and changes_requested(latest) else None,
     )
     db.add(o)
     db.flush()
-    db.add(Interaction(candidate_id=c.id, user_id=user.id, type="offer_letter", subject="Offer letter uploaded", body=o.filename, meta={"offer_id": o.id}, occurred_at=now()))
+    subject = "Revised offer letter uploaded" if o.revision_of else "Offer letter uploaded"
+    db.add(Interaction(candidate_id=c.id, user_id=user.id, type="offer_letter", subject=subject, body=o.filename, meta={"offer_id": o.id}, occurred_at=now()))
     audit(db, "offer.uploaded", "candidate", c.id, user.id, {"offer_id": o.id, "filename": o.filename})
     db.flush()
     return o
+
+
+def changes_requested(o: OfferLetter) -> bool:
+    return o.status == "sent" and o.candidate_response == "changes_requested"
+
+
+def latest_letter(db: Session, candidate_id: int) -> OfferLetter | None:
+    return db.query(OfferLetter).filter(OfferLetter.candidate_id == candidate_id, OfferLetter.status != "superseded").order_by(OfferLetter.id.desc()).first()
 
 
 def approval_token(o: OfferLetter) -> str:
@@ -84,6 +101,8 @@ def from_token(db: Session, token: str) -> OfferLetter | None:
 
 
 def submit(db: Session, o: OfferLetter, user: User, approver_id: int) -> OfferLetter:
+    if o.revision_of:
+        raise OfferError("A revised offer letter goes straight to the candidate; it doesn't need Payroll approval")
     if o.status != "uploaded":
         raise OfferError(f"This offer letter is already {o.status.replace('_', ' ')}")
     approver = db.get(User, approver_id)
@@ -219,10 +238,11 @@ def decide(db: Session, o: OfferLetter, decision: str, note: str, user: User | N
 
 
 def send_to_candidate(db: Session, o: OfferLetter, user: User, message: str = "") -> OfferLetter:
-    """Email the approved offer letter to the candidate, with the PDF attached."""
+    """Email the approved (or revised) offer letter to the candidate, with the PDF attached and a link to respond."""
     from ..mail import send_email
 
-    if o.status != "approved":
+    revised = bool(o.revision_of) and o.status == "uploaded"
+    if o.status != "approved" and not revised:
         raise OfferError("Only an approved offer letter can be sent" if o.status != "sent" else "This offer letter has already been sent")
     c = db.get(Candidate, o.candidate_id)
     if c.purged:
@@ -232,18 +252,26 @@ def send_to_candidate(db: Session, o: OfferLetter, user: User, message: str = ""
     if c.email_opt_out:
         raise OfferError("Candidate has unsubscribed from emails; share the offer letter another way")
     message = (message or "").strip()
+    review = f"{get_settings().app_url}/offer/{candidate_token(o)}"
+    intro = (
+        "As you asked, we've revised your offer letter. Please find the updated letter from Cognitech Technologies attached."
+        if revised
+        else "Thank you for your time through our process. Please find your offer letter from Cognitech Technologies attached."
+    )
     text = (
         f"Hi {c.full_name.split(' ')[0]},\n\n"
-        "Thank you for your time through our process. Please find your offer letter from Cognitech Technologies attached.\n\n"
+        f"{intro}\n\n"
         + (f"{message}\n\n" if message else "")
-        + "Please review it carefully, and reply to this email if you have any questions.\n\n"
+        + "Please review it carefully. To accept it, or to tell us what should change, use this link:\n"
+        f"{review}\n\n"
+        "You can also reply to this email if you have any questions.\n\n"
         f"Best regards,\n{user.name}\nCognitech Technologies"
     )
     pdf = get_storage().get(o.storage_key)
     rec = send_email(
         db,
         c.email,
-        "Your offer letter from Cognitech Technologies",
+        "Your revised offer letter from Cognitech Technologies" if revised else "Your offer letter from Cognitech Technologies",
         text,
         kind="candidate",
         candidate_id=c.id,
@@ -262,11 +290,70 @@ def send_to_candidate(db: Session, o: OfferLetter, user: User, message: str = ""
     # Employment starts on the day the offer letter goes out, unless Onboarding has already set a start date.
     if not c.employment_start_date:
         c.employment_start_date = to_local(o.sent_at).date()
-    db.add(Interaction(candidate_id=c.id, user_id=user.id, type="offer_letter", direction="out", subject=f"Offer letter emailed to {c.email}", body=message, meta={"offer_id": o.id, "email_id": rec.id}, occurred_at=now()))
-    audit(db, "offer.sent", "candidate", c.id, user.id, {"offer_id": o.id, "email_id": rec.id, "to": c.email})
-    if c.owner_id and c.owner_id != user.id:
-        from .notify import notify
+    label = "Revised offer letter" if revised else "Offer letter"
+    db.add(Interaction(candidate_id=c.id, user_id=user.id, type="offer_letter", direction="out", subject=f"{label} emailed to {c.email}", body=message, meta={"offer_id": o.id, "email_id": rec.id}, occurred_at=now()))
+    audit(db, "offer.revision_sent" if revised else "offer.sent", "candidate", c.id, user.id, {"offer_id": o.id, "email_id": rec.id, "to": c.email})
+    from .notify import notify
 
-        notify(db, f"Offer letter sent: {c.full_name}", f"{user.name} emailed the approved offer letter to {c.full_name}.", user_ids=[c.owner_id], link=f"/candidates/{c.id}?tab=offer", kind="success")
+    if revised:
+        # Payroll approved the original; admins and Payroll are told that a revised version went out.
+        ids = [u.id for u in db.query(User).filter(User.role.in_(("admin", "payroll")), User.is_active.is_(True), User.id != user.id).all()]
+        notify(db, f"Revised offer letter sent: {c.full_name}", f"{user.name} sent a revised offer letter to {c.full_name} · {to_local(o.sent_at):%b %d, %Y, %I:%M %p}", user_ids=ids, link=f"/candidates/{c.id}?tab=offer")
+    if c.owner_id and c.owner_id != user.id:
+        notify(db, f"{label} sent: {c.full_name}", f"{user.name} emailed the {'revised' if revised else 'approved'} offer letter to {c.full_name}.", user_ids=[c.owner_id], link=f"/candidates/{c.id}?tab=offer", kind="success")
+    db.flush()
+    return o
+
+
+# ---------------------------------------------------------------------------
+# The candidate's answer (link in the offer email)
+# ---------------------------------------------------------------------------
+def candidate_token(o: OfferLetter) -> str:
+    return sign({"t": "offer_c", "id": o.id, "c": o.candidate_id}, ttl_seconds=CANDIDATE_LINK_TTL_DAYS * 86400)
+
+
+def from_candidate_token(db: Session, token: str) -> OfferLetter | None:
+    body = unsign(token)
+    if not body or body.get("t") != "offer_c":
+        return None
+    o = db.get(OfferLetter, body.get("id"))
+    if o is None or o.candidate_id != body.get("c") or o.status != "sent":
+        return None
+    return o
+
+
+def is_latest(db: Session, o: OfferLetter) -> bool:
+    latest = latest_letter(db, o.candidate_id)
+    return latest is not None and latest.id == o.id
+
+
+def respond(db: Session, o: OfferLetter, action: str, note: str, ip: str | None = None) -> OfferLetter:
+    """The candidate accepts the offer letter or asks for changes. Onboarding is notified either way."""
+    from .notify import notify
+
+    if action not in ("accept", "changes"):
+        raise OfferError("Choose accept or request changes")
+    if not is_latest(db, o):
+        raise OfferError("A newer offer letter has been sent to you. Please use the link in the most recent email.")
+    if o.candidate_response:
+        raise OfferError("Your response to this offer letter is already recorded")
+    note = (note or "").strip()
+    if action == "changes" and not note:
+        raise OfferError("Please tell us what you'd like changed")
+    c = db.get(Candidate, o.candidate_id)
+    o.candidate_response = "accepted" if action == "accept" else "changes_requested"
+    o.candidate_note = note[:4000]
+    o.responded_at = now()
+    subject = "Candidate accepted the offer letter" if action == "accept" else "Candidate asked for changes to the offer letter"
+    db.add(Interaction(candidate_id=c.id, type="offer_letter", direction="in", subject=subject, body=o.candidate_note, meta={"offer_id": o.id, "ip": ip}, meaningful=True, occurred_at=now()))
+    audit(db, f"offer.candidate_{o.candidate_response}", "candidate", c.id, None, {"offer_id": o.id}, ip)
+    ids = [u.id for u in db.query(User).filter(User.role == "onboarding", User.is_active.is_(True)).all()]
+    if o.sent_by:
+        ids.append(o.sent_by)
+    link = f"/candidates/{c.id}?tab=offer"
+    if action == "accept":
+        notify(db, f"{c.full_name} accepted the offer letter", f"{c.full_name} accepted the offer letter ({o.filename}).", user_ids=ids, link=link, kind="success", email=True)
+    else:
+        notify(db, f"{c.full_name} asked for changes to the offer letter", f"{note}\n\nUpload a revised offer letter on the candidate's Offer letter tab.", user_ids=ids, link=link, kind="warning", email=True)
     db.flush()
     return o
