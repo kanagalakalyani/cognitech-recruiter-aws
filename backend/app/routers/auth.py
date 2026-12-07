@@ -2,49 +2,155 @@ from __future__ import annotations
 
 import re
 
-from fastapi import APIRouter, Depends, HTTPException
+from datetime import timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..audit import audit
 from ..config import get_settings
 from ..db import get_db
-from ..deps import current_user, require_roles
-from ..models import Notification, User
+from ..deps import client_ip, current_user, require_roles
+from ..models import LoginEvent, Notification, OutboundEmail, User
+from ..passwords import password_problem, send_link, set_password, user_for_link, verify_password
 from ..serializers import row, user as ser_user
-from ..util import sign
+from ..util import now, sign
 
 router = APIRouter(prefix="/api", tags=["auth"])
 
 
 class LoginIn(BaseModel):
     email: str
+    password: str = ""
+
+
+BAD_LOGIN = "Incorrect email or password"
+BAD_LINK = "This link is invalid, has expired or has already been used. Request a new one from the sign-in page."
+
+
+def _session_token(u: User) -> str:
+    return sign({"t": "session", "uid": u.id, "iat": int(now().timestamp())}, ttl_seconds=get_settings().token_ttl_hours * 3600)
+
+
+def _log_attempt(db: Session, request: Request, email: str, u: User | None, success: bool, reason: str) -> None:
+    db.add(LoginEvent(user_id=u.id if u else None, email=email[:200], success=success, reason=reason, ip=client_ip(request),
+                      user_agent=(request.headers.get("user-agent") or "")[:300] or None, at=now()))
+
+
+def _signed_in(db: Session, request: Request, u: User, how: str) -> dict:
+    u.last_login_at = now()
+    _log_attempt(db, request, u.email, u, True, how)
+    audit(db, "auth.login", "user", u.id, u.id, {"mode": how}, ip=client_ip(request))
+    db.commit()
+    return {"token": _session_token(u), "user": ser_user(u)}
+
+
+def _password_mode() -> None:
+    if get_settings().auth_mode == "oidc":
+        raise HTTPException(400, "Password sign-in is turned off; sign in with SSO")
 
 
 @router.post("/auth/login")
-def login(body: LoginIn, db: Session = Depends(get_db)):
-    s = get_settings()
-    if s.auth_mode != "dev":
-        raise HTTPException(400, "Password-less dev login is disabled; sign in with SSO")
-    u = db.query(User).filter(User.email == body.email.lower(), User.is_active.is_(True)).one_or_none()
+def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
+    _password_mode()
+    email = body.email.strip().lower()
+    u = db.query(User).filter(User.email == email).one_or_none()
+    ok = verify_password(body.password, u.password_hash if u else None)
+    reason = None
     if u is None:
-        raise HTTPException(401, "Unknown user")
-    audit(db, "auth.login", "user", u.id, u.id, {"mode": "dev"})
-    db.commit()
-    return {"token": sign({"t": "session", "uid": u.id}, ttl_seconds=s.token_ttl_hours * 3600), "user": ser_user(u)}
+        reason = "unknown_email"
+    elif not ok:
+        reason = "no_password" if not u.password_hash else "wrong_password"
+    elif not u.is_active:
+        reason = "inactive"
+    if reason:
+        _log_attempt(db, request, email, u, False, reason)
+        db.commit()
+        # The same message whatever went wrong, so the form doesn't reveal which emails have accounts.
+        raise HTTPException(401, BAD_LOGIN)
+    return _signed_in(db, request, u, "password")
 
 
 @router.get("/auth/config")
 def auth_config():
     s = get_settings()
-    return {"mode": s.auth_mode, "issuer": s.oidc_issuer, "client_id": s.oidc_client_id}
+    return {"mode": "oidc" if s.auth_mode == "oidc" else "password", "issuer": s.oidc_issuer, "client_id": s.oidc_client_id}
 
 
-@router.get("/auth/dev-users")
-def dev_users(db: Session = Depends(get_db)):
-    if get_settings().auth_mode != "dev":
-        return []
-    return [ser_user(u) for u in db.query(User).filter(User.is_active.is_(True)).order_by(User.id).all()]
+class ForgotIn(BaseModel):
+    email: str
+
+
+@router.post("/auth/forgot-password")
+def forgot_password(body: ForgotIn, request: Request, db: Session = Depends(get_db)):
+    """Email a reset link if the address belongs to an active user. The answer is the same either way."""
+    _password_mode()
+    u = db.query(User).filter(User.email == body.email.strip().lower(), User.is_active.is_(True)).one_or_none()
+    if u is not None:
+        recent = (
+            db.query(OutboundEmail)
+            .filter(OutboundEmail.user_id == u.id, OutboundEmail.kind == "system", OutboundEmail.subject.like("Reset your %"),
+                    OutboundEmail.created_at >= now() - timedelta(minutes=2))
+            .first()
+        )
+        if recent is None:
+            send_link(db, u, "reset")
+            audit(db, "auth.reset_requested", "user", u.id, None, {}, ip=client_ip(request))
+            db.commit()
+    return {"ok": True}
+
+
+@router.get("/auth/set-password/{token}")
+def check_link(token: str, db: Session = Depends(get_db)):
+    found = user_for_link(db, token)
+    if found is None:
+        raise HTTPException(400, BAD_LINK)
+    u, purpose = found
+    return {"name": u.name, "email": u.email, "purpose": purpose}
+
+
+class SetPasswordIn(BaseModel):
+    token: str
+    password: str
+
+
+@router.post("/auth/set-password")
+def use_link(body: SetPasswordIn, request: Request, db: Session = Depends(get_db)):
+    """Set a password from an invite or reset link, then sign the user in."""
+    _password_mode()
+    found = user_for_link(db, body.token)
+    if found is None:
+        raise HTTPException(400, BAD_LINK)
+    u, purpose = found
+    problem = password_problem(body.password, u.email)
+    if problem:
+        raise HTTPException(422, problem)
+    set_password(u, body.password)
+    audit(db, "auth.password_set", "user", u.id, u.id, {"via": purpose}, ip=client_ip(request))
+    return _signed_in(db, request, u, f"{purpose}_link")
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@router.post("/auth/change-password")
+def change_password(body: ChangePasswordIn, request: Request, db: Session = Depends(get_db), u: User = Depends(current_user)):
+    """Change your own password. Other signed-in devices are signed out; this one gets a fresh session."""
+    _password_mode()
+    if not verify_password(body.current_password, u.password_hash):
+        raise HTTPException(400, "Your current password is incorrect")
+    problem = password_problem(body.new_password, u.email)
+    if problem:
+        raise HTTPException(422, problem)
+    if body.new_password == body.current_password:
+        raise HTTPException(422, "Choose a password different from your current one")
+    set_password(u, body.new_password)
+    audit(db, "auth.password_changed", "user", u.id, u.id, {}, ip=client_ip(request))
+    db.commit()
+    return {"token": _session_token(u)}
 
 
 @router.get("/me")
@@ -93,8 +199,34 @@ def create_user(body: UserIn, db: Session = Depends(get_db), u: User = Depends(r
     db.add(nu)
     db.flush()
     audit(db, "user.created", "user", nu.id, u.id, {"role": nu.role})
+    if get_settings().auth_mode != "oidc":
+        send_link(db, nu, "invite")
     db.commit()
     return ser_user(nu)
+
+
+@router.post("/users/{uid}/password-link")
+def send_password_link(uid: int, db: Session = Depends(get_db), u: User = Depends(require_roles("admin"))):
+    """Email the user a link to set their password: an invite if they've never set one, otherwise a reset."""
+    _password_mode()
+    target = db.get(User, uid)
+    if target is None:
+        raise HTTPException(404)
+    if not target.is_active:
+        raise HTTPException(409, "Reactivate this user first")
+    purpose = "reset" if target.password_hash else "invite"
+    url = send_link(db, target, purpose)
+    audit(db, "auth.password_link_sent", "user", uid, u.id, {"purpose": purpose})
+    db.commit()
+    return {"purpose": purpose, "email": target.email, "url": url}
+
+
+@router.get("/users/{uid}/logins")
+def login_history(uid: int, db: Session = Depends(get_db), u: User = Depends(require_roles("admin"))):
+    if db.get(User, uid) is None:
+        raise HTTPException(404)
+    rows = db.query(LoginEvent).filter_by(user_id=uid).order_by(LoginEvent.at.desc(), LoginEvent.id.desc()).limit(50).all()
+    return [{"at": r.at, "success": r.success, "reason": r.reason, "ip": r.ip, "user_agent": r.user_agent} for r in rows]
 
 
 @router.patch("/users/{uid}")

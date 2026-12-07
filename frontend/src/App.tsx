@@ -5,6 +5,7 @@ import { Loading, ToastProvider } from "./components/ui";
 import { AuthProvider, isStaff, useAuth } from "./lib/auth";
 
 const Login = lazy(() => import("./pages/Login"));
+const SetPassword = lazy(() => import("./pages/SetPassword"));
 const Home = lazy(() => import("./pages/Home"));
 const TaskMap = lazy(() => import("./pages/TaskMap"));
 const Workflows = lazy(() => import("./pages/Workflows"));
@@ -45,6 +46,7 @@ export default function App() {
           <Suspense fallback={<Loading />}>
             <Routes>
               <Route path="/login" element={<Login />} />
+              <Route path="/set-password/:token" element={<SetPassword />} />
               <Route path="/portal/:token" element={<Portal />} />
               <Route path="/consent/:token" element={<Consent />} />
               <Route path="/offer/:token" element={<OfferReview />} />

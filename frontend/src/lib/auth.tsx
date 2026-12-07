@@ -1,10 +1,28 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { get, getToken, post, setToken } from "./api";
 
-export type User = { id: number; name: string; email: string; role: string; digest_enabled: boolean; digest_prefs: Record<string, any> };
+export type User = {
+  id: number;
+  name: string;
+  email: string;
+  role: string;
+  is_active?: boolean;
+  digest_enabled: boolean;
+  digest_prefs: Record<string, any>;
+  has_password?: boolean;
+  last_login_at?: string | null;
+};
 
-type Ctx = { user: User | null; loading: boolean; login: (email: string) => Promise<void>; logout: () => void; refresh: () => Promise<void> };
-const AuthCtx = createContext<Ctx>({ user: null, loading: true, login: async () => {}, logout: () => {}, refresh: async () => {} });
+type Ctx = {
+  user: User | null;
+  loading: boolean;
+  login: (email: string, password: string) => Promise<void>;
+  /** Store a session the API handed back (after setting a password). */
+  startSession: (token: string, user?: User) => void;
+  logout: () => void;
+  refresh: () => Promise<void>;
+};
+const AuthCtx = createContext<Ctx>({ user: null, loading: true, login: async () => {}, startSession: () => {}, logout: () => {}, refresh: async () => {} });
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
@@ -29,16 +47,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     refresh();
   }, []);
 
-  async function login(email: string) {
-    const r = await post<{ token: string; user: User }>("/api/auth/login", { email });
+  async function login(email: string, password: string) {
+    const r = await post<{ token: string; user: User }>("/api/auth/login", { email, password });
     setToken(r.token);
     setUser(r.user);
+  }
+  function startSession(token: string, u?: User) {
+    setToken(token);
+    if (u) setUser(u);
   }
   function logout() {
     setToken(null);
     setUser(null);
   }
-  return <AuthCtx.Provider value={{ user, loading, login, logout, refresh }}>{children}</AuthCtx.Provider>;
+  return <AuthCtx.Provider value={{ user, loading, login, startSession, logout, refresh }}>{children}</AuthCtx.Provider>;
 }
 
 export const useAuth = () => useContext(AuthCtx);

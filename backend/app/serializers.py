@@ -26,7 +26,10 @@ def row(obj, exclude: set[str] | None = None) -> dict:
 
 
 def user(u) -> dict:
-    return {"id": u.id, "name": u.name, "email": u.email, "role": u.role, "is_active": u.is_active, "digest_enabled": u.digest_enabled, "digest_prefs": u.digest_prefs or {}} if u else None
+    if not u:
+        return None
+    return {"id": u.id, "name": u.name, "email": u.email, "role": u.role, "is_active": u.is_active, "digest_enabled": u.digest_enabled,
+            "digest_prefs": u.digest_prefs or {}, "has_password": bool(u.password_hash), "last_login_at": u.last_login_at}
 
 
 def candidate_card(c) -> dict:

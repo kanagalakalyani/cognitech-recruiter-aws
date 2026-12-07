@@ -1,3 +1,6 @@
+from tests.conftest import login
+
+
 def test_only_admins_edit_names_and_emails(client, auth, db, users):
     target = users["payroll"]
     url = f"/api/users/{target.id}"
@@ -9,7 +12,7 @@ def test_only_admins_edit_names_and_emails(client, auth, db, users):
     r = client.patch(url, json={"name": "  Ravi K  ", "email": " Ravi.K@Example.com "}, headers=auth("admin"))
     assert r.status_code == 200 and r.json()["name"] == "Ravi K" and r.json()["email"] == "ravi.k@example.com"
     # They now sign in with the new email.
-    assert client.post("/api/auth/login", json={"email": "ravi.k@example.com"}).status_code == 200
+    assert login(client, "ravi.k@example.com").status_code == 200
 
 
 def test_user_name_and_email_are_checked(client, auth, users):

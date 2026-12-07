@@ -4,7 +4,9 @@ Base URL: `http://localhost:8000`. Interactive docs (Swagger UI): `/docs`. OpenA
 
 ## Authentication
 
-* **Dev** (`AUTH_MODE=dev`): `POST /api/auth/login {"email": "priya.raman@cognitech.example"}` → `{token}`. Send `Authorization: Bearer <token>`.
+* **Password** (`AUTH_MODE=password`, the default): `POST /api/auth/login {"email": "...", "password": "..."}` → `{token, user}`. Send `Authorization: Bearer <token>`.
+  New users get an emailed invite link (7 days) to set a password; "forgot password" sends a reset link (1 hour). Links work once.
+  Changing or resetting a password signs out the user's other sessions. Every attempt is recorded for the admin's sign-in history.
 * **SSO** (`AUTH_MODE=oidc`): send the IdP ID token as the bearer token; it is verified against the issuer's JWKS and mapped to a user by email.
 * **Public** endpoints (`/api/public/*`, `/api/t/*`) are authorised by unguessable tokens (portal, consent) or HMAC-signed tokens (digest actions, unsubscribe).
 * **Webhooks** (`/api/webhooks/*`) need `X-Webhook-Secret: <WEBHOOK_SECRET>` or `X-Signature: sha256=<hex HMAC-SHA256 of the raw body>`.
@@ -30,14 +32,19 @@ Errors return `{"detail": ...}`. Guardrail refusals return **422** with `{"detai
 | Method | Path | Summary |
 |---|---|---|
 | GET | `/api/auth/config` | Auth Config |
-| GET | `/api/auth/dev-users` | Dev Users |
-| POST | `/api/auth/login` | Login |
+| POST | `/api/auth/login` | Login with email + password |
+| POST | `/api/auth/forgot-password` | Email a reset link (same answer whether or not the email exists) |
+| GET | `/api/auth/set-password/{token}` | Check an invite / reset link |
+| POST | `/api/auth/set-password` | Set a password from a link and sign in |
+| POST | `/api/auth/change-password` | Change your own password |
 | GET | `/api/me` | Me |
 | GET | `/api/notifications` | Notifications |
 | POST | `/api/notifications/read` | Read All |
 | GET | `/api/users` | Users |
 | POST | `/api/users` | Create User |
 | PATCH | `/api/users/{uid}` | Update User |
+| POST | `/api/users/{uid}/password-link` | Admin: email an invite or reset link |
+| GET | `/api/users/{uid}/logins` | Admin: the user's last 50 sign-in attempts |
 
 ### Task Map
 

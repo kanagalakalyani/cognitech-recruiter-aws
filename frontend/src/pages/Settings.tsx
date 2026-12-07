@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
-import { AlertTriangle, CheckCircle2, Eye, Lock, Mail, MinusCircle, Pencil, Plug, Plus, Send, ShieldAlert, UserPlus } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Copy, Eye, History, KeyRound, Lock, Mail, MinusCircle, Pencil, Plug, Plus, Send, ShieldAlert, UserPlus } from "lucide-react";
 import { ApiError, api, errMsg, get, patch, post, put } from "../lib/api";
 import { ROLE_LABELS, isManager, useAuth } from "../lib/auth";
 import { OUTCOMES, STAGE_LABELS, STAGE_ORDER, fmtDate, fmtDateTime, humanize, relTime } from "../lib/format";
 import { useApi } from "../lib/hooks";
 import { Badge, Button, Card, Empty, ErrorBox, Field, Loading, Modal, PageHeader, Tabs, Toggle, cx, useToast } from "../components/ui";
+import { PasswordRules, passwordChecks } from "./SetPassword";
 
 type SettingsResp = { values: Record<string, any>; defaults: Record<string, any> };
 
@@ -55,6 +56,7 @@ export default function Settings() {
     { key: "cadences", label: "Follow-up cadences" },
     { key: "guardrails", label: "Guardrails & limits" },
     { key: "integrations", label: "Integrations" },
+    { key: "account", label: "My account" },
     ...(admin ? [{ key: "users", label: "Users & roles" }] : []),
   ];
   const [params, setParams] = useSearchParams();
@@ -71,6 +73,7 @@ export default function Settings() {
       {tab === "cadences" && (settings.data ? <CadenceTab settings={settings.data} manager={manager} onSaved={settings.reload} /> : <Loading />)}
       {tab === "guardrails" && (settings.data ? <GuardrailsTab settings={settings.data} manager={manager} onSaved={settings.reload} /> : <Loading />)}
       {tab === "integrations" && <IntegrationsTab />}
+      {tab === "account" && <AccountTab />}
       {tab === "users" && admin && <UsersTab />}
     </div>
   );
@@ -770,6 +773,98 @@ function IntegrationsTab() {
 }
 
 // ---------------------------------------------------------------------------
+// My account: change your own password
+// ---------------------------------------------------------------------------
+function AccountTab() {
+  const { user, startSession } = useAuth();
+  const toast = useToast();
+  const cfg = useApi<any>("/api/auth/config");
+  const [cur, setCur] = useState("");
+  const [pw, setPw] = useState("");
+  const [pw2, setPw2] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const valid = !!cur && passwordChecks(pw, user?.email).every((c) => c.ok) && pw === pw2;
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setErr(null);
+    try {
+      const r = await post<{ token: string }>("/api/auth/change-password", { current_password: cur, new_password: pw });
+      startSession(r.token);
+      setCur("");
+      setPw("");
+      setPw2("");
+      toast("success", "Password changed. Other devices have been signed out.");
+    } catch (ex) {
+      setErr(errMsg(ex));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="grid gap-3 lg:grid-cols-2">
+      <Card title="Your account">
+        <dl className="grid grid-cols-[8rem_1fr] gap-y-2 text-sm">
+          <dt className="text-slate-500">Name</dt>
+          <dd>{user?.name}</dd>
+          <dt className="text-slate-500">Email</dt>
+          <dd className="break-all">{user?.email}</dd>
+          <dt className="text-slate-500">Role</dt>
+          <dd>{ROLE_LABELS[user?.role || ""] || user?.role}</dd>
+        </dl>
+        <p className="mt-3 text-xs text-slate-500">Only an admin can change your name, email or role.</p>
+      </Card>
+      {cfg.data?.mode === "oidc" ? (
+        <Card title="Password">
+          <p className="text-sm text-slate-600 dark:text-slate-300">You sign in with single sign-on, so your password is managed by your company account.</p>
+        </Card>
+      ) : (
+        <Card title="Change password" subtitle="Changing it signs you out everywhere else">
+          <form onSubmit={save} className="space-y-3">
+            <input type="email" autoComplete="username" value={user?.email || ""} readOnly hidden />
+            <Field label="Current password">
+              <input className="input" type="password" autoComplete="current-password" value={cur} onChange={(e) => setCur(e.target.value)} />
+            </Field>
+            <Field label="New password">
+              <input className="input" type="password" autoComplete="new-password" value={pw} onChange={(e) => setPw(e.target.value)} />
+            </Field>
+            <PasswordRules password={pw} email={user?.email} />
+            <Field label="Confirm new password">
+              <input className="input" type="password" autoComplete="new-password" value={pw2} onChange={(e) => setPw2(e.target.value)} />
+            </Field>
+            {pw2 && pw !== pw2 && <p className="text-xs text-red-600 dark:text-red-300">The passwords don't match</p>}
+            <ErrorBox error={err} />
+            <Button type="submit" variant="primary" loading={busy} disabled={!valid}>
+              Change password
+            </Button>
+          </form>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+/** "Chrome on Windows" from a user-agent string. */
+function browserName(ua?: string | null) {
+  if (!ua) return "—";
+  const b = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : null;
+  const os = /Windows/.test(ua) ? "Windows" : /iPhone|iPad/.test(ua) ? "iOS" : /Mac OS X/.test(ua) ? "macOS" : /Android/.test(ua) ? "Android" : /Linux/.test(ua) ? "Linux" : null;
+  return b && os ? `${b} on ${os}` : b || os || ua.slice(0, 40);
+}
+
+const LOGIN_REASONS: Record<string, string> = {
+  password: "Password",
+  invite_link: "Set password from invite",
+  reset_link: "Reset password",
+  wrong_password: "Wrong password",
+  no_password: "No password set yet",
+  inactive: "Account inactive",
+};
+
+// ---------------------------------------------------------------------------
 // Users & roles (admin)
 // ---------------------------------------------------------------------------
 const ROLES = ["recruiter", "ta_lead", "coordinator", "payroll", "immigration", "onboarding", "marketing", "admin"];
@@ -778,23 +873,38 @@ function UsersTab() {
   const { user: me } = useAuth();
   const toast = useToast();
   const { data, error, loading, setData } = useApi<any[]>("/api/users");
-  // GET /api/users doesn't include is_active; in dev mode /api/auth/dev-users lists only active users.
-  const [activeIds, setActiveIds] = useState<Set<number> | null>(null);
-  useEffect(() => {
-    get<any[]>("/api/auth/dev-users")
-      .then((list) => setActiveIds(list.length ? new Set(list.map((u) => u.id)) : null))
-      .catch(() => setActiveIds(null));
-  }, []);
-  const [override, setOverride] = useState<Record<number, boolean>>({});
-  const isActive = (u: any) => (u.id in override ? override[u.id] : u.is_active ?? (activeIds ? activeIds.has(u.id) : true));
+  const cfg = useApi<any>("/api/auth/config");
+  const passwords = cfg.data?.mode !== "oidc";
+  const isActive = (u: any) => u.is_active !== false;
   const [busyId, setBusyId] = useState<number | null>(null);
+
+  // Email someone a link to set (invite) or reset their password; the link is also shown in case the email doesn't arrive.
+  const [sent, setSent] = useState<{ name: string; email: string; purpose: string; url: string } | null>(null);
+  async function sendLink(u: any) {
+    setBusyId(u.id);
+    try {
+      const r = await post<any>(`/api/users/${u.id}/password-link`);
+      setSent({ name: u.name, ...r });
+    } catch (e) {
+      toast("error", errMsg(e));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  const [history, setHistory] = useState<{ user: any; rows: any[] | null; error: string | null } | null>(null);
+  function openHistory(u: any) {
+    setHistory({ user: u, rows: null, error: null });
+    get<any[]>(`/api/users/${u.id}/logins`)
+      .then((rows) => setHistory({ user: u, rows, error: null }))
+      .catch((e) => setHistory({ user: u, rows: [], error: errMsg(e) }));
+  }
 
   async function update(u: any, body: any, msg: string) {
     setBusyId(u.id);
     try {
       const r = await patch<any>(`/api/users/${u.id}`, body);
       setData((data || []).map((x) => (x.id === u.id ? { ...x, ...r } : x)));
-      if ("is_active" in body) setOverride({ ...override, [u.id]: body.is_active });
       toast("success", msg);
     } catch (e) {
       toast("error", errMsg(e));
@@ -813,8 +923,7 @@ function UsersTab() {
     try {
       const r = await post<any>("/api/users", { name: nu.name.trim(), email: nu.email.trim(), role: nu.role });
       setData([...(data || []), r].sort((a, b) => a.name.localeCompare(b.name)));
-      setOverride({ ...override, [r.id]: true });
-      toast("success", `${r.name} added`);
+      toast("success", passwords ? `${r.name} added and emailed a link to set their password` : `${r.name} added`);
       setAdding(false);
       setNu({ name: "", email: "", role: "recruiter" });
     } catch (e) {
@@ -868,13 +977,14 @@ function UsersTab() {
         bodyClass="px-0 pb-0"
       >
         <div className="overflow-x-auto scrollbar-thin">
-          <table className="w-full min-w-[720px]">
+          <table className="w-full min-w-[900px]">
             <thead className="border-y border-slate-200 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.03]">
               <tr>
                 <th className="th">Name</th>
                 <th className="th">Email</th>
                 <th className="th">Role</th>
                 <th className="th">Digest</th>
+                <th className="th">Last sign-in</th>
                 <th className="th">Active</th>
                 <th className="th" />
               </tr>
@@ -906,6 +1016,15 @@ function UsersTab() {
                       </select>
                     </td>
                     <td className="td text-slate-600 dark:text-slate-300">{u.digest_enabled ? "On" : "Off"}</td>
+                    <td className="td whitespace-nowrap text-slate-600 dark:text-slate-300">
+                      {u.last_login_at ? (
+                        <span title={fmtDateTime(u.last_login_at)}>{relTime(u.last_login_at)}</span>
+                      ) : passwords && !u.has_password ? (
+                        <Badge tone="amber" title="They haven't set a password yet">Invite pending</Badge>
+                      ) : (
+                        <span className="text-slate-400">Never</span>
+                      )}
+                    </td>
                     <td className="td">
                       <Toggle
                         checked={active}
@@ -914,9 +1033,24 @@ function UsersTab() {
                         label={<span className="text-xs text-slate-500">{active ? "Active" : "Inactive"}</span>}
                       />
                     </td>
-                    <td className="td text-right">
+                    <td className="td text-right whitespace-nowrap">
                       <Button size="sm" variant="ghost" icon={<Pencil className="h-3.5 w-3.5" />} disabled={busyId === u.id} onClick={() => startEdit(u)}>
                         Edit
+                      </Button>
+                      {passwords && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={<KeyRound className="h-3.5 w-3.5" />}
+                          disabled={busyId === u.id || !active}
+                          title={active ? undefined : "Reactivate this user first"}
+                          onClick={() => sendLink(u)}
+                        >
+                          {u.has_password ? "Reset password" : "Resend invite"}
+                        </Button>
+                      )}
+                      <Button size="sm" variant="ghost" icon={<History className="h-3.5 w-3.5" />} onClick={() => openHistory(u)}>
+                        Sign-ins
                       </Button>
                     </td>
                   </tr>
@@ -946,7 +1080,7 @@ function UsersTab() {
           <Field label="Full name">
             <input className="input" value={nu.name} onChange={(e) => setNu({ ...nu, name: e.target.value })} />
           </Field>
-          <Field label="Work email" hint="Must match their SSO identity.">
+          <Field label="Work email" hint={passwords ? "We'll email them a link to set their password. They sign in with this email." : "Must match their SSO identity."}>
             <input className="input" type="email" value={nu.email} onChange={(e) => setNu({ ...nu, email: e.target.value })} />
           </Field>
           <Field label="Role">
@@ -981,11 +1115,74 @@ function UsersTab() {
           <Field label="Full name">
             <input className="input" value={eu.name} onChange={(e) => setEu({ ...eu, name: e.target.value })} />
           </Field>
-          <Field label="Work email" hint="They sign in with this email, so it must match their SSO identity.">
+          <Field label="Work email" hint={passwords ? "They sign in with this email." : "They sign in with this email, so it must match their SSO identity."}>
             <input className="input" type="email" value={eu.email} onChange={(e) => setEu({ ...eu, email: e.target.value })} />
           </Field>
           <ErrorBox error={editErr} />
         </div>
+      </Modal>
+
+      <Modal
+        open={!!sent}
+        onClose={() => setSent(null)}
+        title={sent?.purpose === "invite" ? "Invite sent" : "Reset link sent"}
+        footer={<Button variant="primary" onClick={() => setSent(null)}>Done</Button>}
+      >
+        {sent && (
+          <div className="space-y-3 text-sm">
+            <p>
+              We emailed <strong>{sent.email}</strong> a link to {sent.purpose === "invite" ? "set" : "reset"} {sent.name.split(" ")[0]}'s password. It works once
+              and expires in {sent.purpose === "invite" ? "7 days" : "1 hour"}.
+            </p>
+            <Field label="If the email doesn't arrive, send them this link yourself">
+              <div className="flex gap-2">
+                <input className="input font-mono text-xs" readOnly value={sent.url} onFocus={(e) => e.target.select()} />
+                <Button
+                  icon={<Copy className="h-3.5 w-3.5" />}
+                  onClick={() => navigator.clipboard?.writeText(sent.url).then(() => toast("success", "Link copied"), () => toast("error", "Couldn't copy; select the link and copy it"))}
+                >
+                  Copy
+                </Button>
+              </div>
+            </Field>
+          </div>
+        )}
+      </Modal>
+
+      <Modal open={!!history} onClose={() => setHistory(null)} title={`Sign-in history · ${history?.user.name || ""}`} wide>
+        {history && !history.rows ? (
+          <Loading />
+        ) : history?.error ? (
+          <ErrorBox error={history.error} />
+        ) : history?.rows?.length ? (
+          <div className="overflow-x-auto scrollbar-thin -mx-1">
+            <table className="w-full min-w-[560px]">
+              <thead>
+                <tr>
+                  <th className="th">When</th>
+                  <th className="th">Result</th>
+                  <th className="th">How / why</th>
+                  <th className="th">IP address</th>
+                  <th className="th">Browser</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-white/5">
+                {history.rows.map((r, i) => (
+                  <tr key={i}>
+                    <td className="td whitespace-nowrap tabular">{fmtDateTime(r.at)}</td>
+                    <td className="td">{r.success ? <Badge tone="green">Signed in</Badge> : <Badge tone="red">Failed</Badge>}</td>
+                    <td className="td text-slate-600 dark:text-slate-300">{LOGIN_REASONS[r.reason] || humanize(r.reason || "")}</td>
+                    <td className="td tabular text-slate-600 dark:text-slate-300">{r.ip || "—"}</td>
+                    <td className="td text-slate-600 dark:text-slate-300" title={r.user_agent || undefined}>{browserName(r.user_agent)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="mt-2 px-1 text-xs text-slate-500">The 50 most recent attempts.</p>
+          </div>
+        ) : (
+          <Empty icon={<History className="h-8 w-8" />} title="No sign-ins yet" />
+        )}
       </Modal>
     </div>
   );

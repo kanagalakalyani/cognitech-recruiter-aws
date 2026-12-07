@@ -1,6 +1,7 @@
 """Authentication and role-based access.
 
-* AUTH_MODE=dev  — sign in by choosing a seeded user; the API issues an HMAC-signed token.
+* AUTH_MODE=password — sign in with email and password (app.routers.auth); the API issues an
+  HMAC-signed session token. Sessions issued before the user's last password change are rejected.
 * AUTH_MODE=oidc — SSO: the frontend obtains an ID token from your IdP (Okta, Entra ID,
   Google Workspace); the API verifies it against the issuer's JWKS and maps the email to a user.
 """
@@ -15,7 +16,7 @@ from .config import get_settings
 from .constants import ROSTER_ROLES, ROSTER_STAGES
 from .db import get_db
 from .models import Candidate, OfferLetter, Ticket, User
-from .util import unsign
+from .util import aware, unsign
 
 STAFF_ALL_CANDIDATES = {"recruiter", "ta_lead", "coordinator", "admin"}
 
@@ -44,7 +45,12 @@ def _user_from_token(db: Session, token: str) -> User | None:
     if not body or body.get("t") != "session":
         return None
     u = db.get(User, body.get("uid"))
-    return u if u and u.is_active else None
+    if u is None or not u.is_active:
+        return None
+    changed = aware(u.password_changed_at)
+    if changed and int(body.get("iat", 0)) < int(changed.timestamp()):
+        return None
+    return u
 
 
 def current_user(request: Request, db: Session = Depends(get_db)) -> User:

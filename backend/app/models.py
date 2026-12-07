@@ -67,6 +67,25 @@ class User(Base):
     digest_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     digest_prefs: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    # Email + password sign-in (see app.passwords). No hash means they haven't set a password yet.
+    password_hash: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    # Sessions issued before this are rejected, so a password change or reset signs out other devices.
+    password_changed_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    last_login_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+
+
+class LoginEvent(Base):
+    """One sign-in attempt, successful or not. `user_id` is empty when the email matched no user."""
+
+    __tablename__ = "login_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    email: Mapped[str] = mapped_column(String(200))
+    success: Mapped[bool] = mapped_column(Boolean)
+    reason: Mapped[str | None] = mapped_column(String(40), nullable=True)  # why it failed, or how it succeeded
+    ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    at: Mapped[datetime] = mapped_column(TS, default=utcnow, index=True)
 
 
 # ---------------------------------------------------------------------------

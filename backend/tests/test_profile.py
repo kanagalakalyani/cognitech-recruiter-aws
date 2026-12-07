@@ -1,11 +1,11 @@
 from datetime import date
 
 from app.models import AuditLog, Candidate
-from tests.conftest import fill_item, grant_consent
+from tests.conftest import fill_item, grant_consent, login
 
 
 def _login(client, user):
-    return {"Authorization": f"Bearer {client.post('/api/auth/login', json={'email': user.email}).json()['token']}"}
+    return {"Authorization": f"Bearer {login(client, user.email).json()['token']}"}
 
 
 def test_only_onboarding_and_admin_edit_the_profile(client, auth, db, make_candidate):
