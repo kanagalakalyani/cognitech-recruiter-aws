@@ -147,7 +147,7 @@ def integrations(u: User = Depends(current_user)):
         {"key": "sheets", "name": "Google Sheets / CSV", "status": "import", "connected": True, "detail": "Requirements → Import CSV"},
         {"key": "llm", "name": "AI layer", "status": s.llm_provider, "connected": s.llm_provider != "template" and bool(s.anthropic_api_key), "detail": "Drafts are always human-approved"},
         {"key": "storage", "name": "Document storage", "status": s.storage_backend, "connected": True, "detail": "Encrypted at rest (Fernet + SSE for S3)"},
-        {"key": "sso", "name": "Single sign-on", "status": s.auth_mode, "connected": s.auth_mode == "oidc", "detail": s.oidc_issuer or "Dev login enabled"},
+        {"key": "sso", "name": "Single sign-on", "status": s.auth_mode, "connected": s.auth_mode == "oidc", "detail": s.oidc_issuer or "Email and password sign-in"},
     ]
 
 

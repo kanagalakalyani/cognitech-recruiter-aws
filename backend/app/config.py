@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
 
     # Auth
-    auth_mode: str = "dev"  # dev | oidc
+    auth_mode: str = "password"  # password | oidc  ("dev" is treated as password)
     oidc_issuer: str = ""
     oidc_client_id: str = ""
     oidc_audience: str = ""

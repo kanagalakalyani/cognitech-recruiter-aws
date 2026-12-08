@@ -17,7 +17,8 @@ cp .env.example .env
 docker compose up --build
 ```
 
-* App: http://localhost:5173 (pick a demo user on the sign-in screen)
+* App: http://localhost:5173 (sign in with email and password; to get a first password, use "Forgot password?" or
+  run `docker compose exec api python -m app.seed.password_link you@company.com` and open the link it prints)
 * API docs: http://localhost:8000/docs
 * Outgoing email (Mailhog): http://localhost:8025
 
@@ -120,7 +121,7 @@ Estimated recurring task time per recruiter: **39.8 h/week → 19.6 h/week (20.2
 | Google Sheets / CSV | Requirements → Import CSV |
 | AI | `LLM_PROVIDER=anthropic` + `ANTHROPIC_API_KEY` for richer drafts; default `template` needs no external calls |
 | Storage | Local encrypted, or S3/MinIO (`STORAGE_BACKEND=s3`) |
-| SSO | `AUTH_MODE=oidc` with issuer / client id (Okta, Entra ID, Google Workspace) |
+| Sign-in | `AUTH_MODE=password` (default): email + password, with emailed invite / reset links. Or `AUTH_MODE=oidc` with issuer / client id (Okta, Entra ID, Google Workspace) |
 | Calendar, e-signature, telephony | Hooks are in place (`meeting` interactions, offer-letter document item, call logging API); connectors are not included in this build |
 
 ---

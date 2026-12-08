@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from app.models import Candidate, DocumentItem, DocumentRequest, TaskItem, Ticket
 from app.util import now
-from tests.conftest import fill_item, grant_consent
+from tests.conftest import fill_item, grant_consent, login
 
 
 def test_auth_required(client):
@@ -200,7 +200,7 @@ def test_document_download_restricted_and_audited(client, auth, db, make_candida
     assert fill_item(db, dso)["ok"]
     db.commit()
     # Recruiters, even the owner, don't see typed answers, the portal link or the folder, and can't open files.
-    token = client.post("/api/auth/login", json={"email": users["recruiters"][1].email}).json()["token"]
+    token = login(client, users["recruiters"][1].email).json()["token"]
     owner_h = {"Authorization": f"Bearer {token}"}
     docs = client.get(f"/api/candidates/{c.id}", headers=owner_h).json()["documents"]
     shown = {i["doc_type"]: i for i in docs["items"]}

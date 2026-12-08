@@ -15,7 +15,7 @@ os.environ.setdefault("STORAGE_PATH", os.path.join(_tmp, "storage"))
 os.environ["EMBEDDED_WORKER"] = "false"
 os.environ["MAIL_BACKEND"] = "console"
 os.environ["LLM_PROVIDER"] = "template"
-os.environ["AUTH_MODE"] = "dev"
+os.environ["AUTH_MODE"] = "password"
 os.environ["WEBHOOK_SECRET"] = "test-secret"
 os.environ["SECRET_KEY"] = "test-secret-key"
 
@@ -26,6 +26,24 @@ from app.db import Base, SessionLocal, init_engine  # noqa: E402
 from app.storage import reset_storage  # noqa: E402
 
 TEST_URL = os.environ.get("TEST_DATABASE_URL", f"sqlite:///{_tmp}/test.db")
+
+# Every seeded user's password in tests. Hashed once (scrypt is deliberately slow).
+TEST_PASSWORD = "Test-pass-123"
+_TEST_HASH = None
+
+
+def _test_hash() -> str:
+    global _TEST_HASH
+    if _TEST_HASH is None:
+        from app.passwords import hash_password
+
+        _TEST_HASH = hash_password(TEST_PASSWORD)
+    return _TEST_HASH
+
+
+def login(client, email: str, password: str = TEST_PASSWORD):
+    return client.post("/api/auth/login", json={"email": email, "password": password})
+
 
 # A Wednesday, 10:00 AM Eastern (14:00 UTC).
 BASE_TIME = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
@@ -70,7 +88,8 @@ def db(clock):
     from app.seed.run import seed_reference
     from app.seed.sample_data import DEMO_USERS, seed_users
 
-    seed_users(s, DEMO_USERS)
+    for u in seed_users(s, DEMO_USERS).values():
+        u.password_hash = _test_hash()
     seed_reference(s)
     s.commit()
     yield s
@@ -165,7 +184,7 @@ def client(db):
 def auth(client, users):
     def _auth(role="recruiter"):
         u = users[role]
-        r = client.post("/api/auth/login", json={"email": u.email})
+        r = login(client, u.email)
         assert r.status_code == 200, r.text
         return {"Authorization": f"Bearer {r.json()['token']}"}
 
